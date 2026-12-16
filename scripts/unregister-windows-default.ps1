@@ -28,11 +28,17 @@ if ($null -ne $regApps) {
 
 foreach ($sub in @(
     "Software\fuwMediaReproducer",
+    "Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer",
     "Software\Classes\Applications\fuwMediaReproducer.exe",
     "Software\Classes\fuwMediaReproducer.Image",
     "Software\Classes\fuwMediaReproducer.Video"
 )) {
     $hkcu.DeleteSubKeyTree($sub, $false)
+}
+
+$shortcutPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\fuwMediaReproducer.lnk"
+if (Test-Path -LiteralPath $shortcutPath) {
+    Remove-Item -LiteralPath $shortcutPath -Force
 }
 
 foreach ($ext in $exts) {

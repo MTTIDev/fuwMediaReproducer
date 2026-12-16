@@ -28,6 +28,11 @@ $sourceDir = Split-Path -Parent $SourceExe
 foreach ($dll in (Get-ChildItem -LiteralPath $sourceDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)) {
     Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $installDir $dll.Name) -Force
 }
+$uninstallScriptSrc = Join-Path $PSScriptRoot "unregister-windows-default.ps1"
+$uninstallScriptDst = Join-Path $installDir "unregister-windows-default.ps1"
+if (Test-Path -LiteralPath $uninstallScriptSrc) {
+    Copy-Item -LiteralPath $uninstallScriptSrc -Destination $uninstallScriptDst -Force
+}
 
 $imageExts = @(
     ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".apng", ".gif", ".webp", ".bmp", ".ico",
@@ -46,6 +51,15 @@ function Set-RegString([string]$SubKey, [string]$Name, [string]$Value) {
     $k = $hkcu.CreateSubKey($SubKey, $true)
     try {
         $k.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String)
+    } finally {
+        $k.Dispose()
+    }
+}
+
+function Set-RegDword([string]$SubKey, [string]$Name, [int]$Value) {
+    $k = $hkcu.CreateSubKey($SubKey, $true)
+    try {
+        $k.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::DWord)
     } finally {
         $k.Dispose()
     }
@@ -120,7 +134,30 @@ foreach ($group in $extGroups) {
 
 Set-RegString "Software\RegisteredApplications" "fuwMediaReproducer" "Software\fuwMediaReproducer\Capabilities"
 
-# 4. Notify Windows Shell
+# 4. Start Menu shortcut & Installed Apps entry
+$startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
+$shortcutPath = Join-Path $startMenuDir "fuwMediaReproducer.lnk"
+$wsh = New-Object -ComObject WScript.Shell
+$shortcut = $wsh.CreateShortcut($shortcutPath)
+$shortcut.TargetPath = $installExe
+$shortcut.WorkingDirectory = $installDir
+$shortcut.IconLocation = $iconVal
+$shortcut.Description = "fuwMediaReproducer — Private image & video viewer"
+$shortcut.Save()
+
+$uninstallKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer"
+$uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScriptDst`""
+Set-RegString $uninstallKey "DisplayName" "fuwMediaReproducer"
+Set-RegString $uninstallKey "DisplayVersion" "0.1.0"
+Set-RegString $uninstallKey "Publisher" "Mario Onetti"
+Set-RegString $uninstallKey "DisplayIcon" $installExe
+Set-RegString $uninstallKey "InstallLocation" $installDir
+Set-RegString $uninstallKey "UninstallString" $uninstallCmd
+Set-RegDword $uninstallKey "NoModify" 1
+Set-RegDword $uninstallKey "NoRepair" 1
+
+# 5. Notify Windows Shell
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -132,6 +169,7 @@ public static class FuwShellNotify {
 [FuwShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
 
 Write-Host "fuwMediaReproducer installed at: $installExe"
+Write-Host "Start Menu shortcut: $shortcutPath"
 Write-Host "Registered formats: $($imageExts.Count) image + $($videoExts.Count) video ($($imageExts.Count + $videoExts.Count) total)"
 Write-Host "Per-user fallback defaults assigned ($($autoDefaultExts.Count)): $($autoDefaultExts -join ', ')"
 
