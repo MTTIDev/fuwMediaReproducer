@@ -733,8 +733,11 @@ impl FuwApp {
     }
 
     fn current_reconstruct_plan(&self, ppp: f32) -> ReconstructPlan {
+        let pisa_ready = self
+            .ai_upscaler
+            .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL);
         let Some(vp) = &self.video_player else {
-            return reconstruct::plan_reconstruction(1280, 720, None, &self.settings);
+            return reconstruct::plan_reconstruction(1280, 720, None, &self.settings, pisa_ready);
         };
         let [fw, fh] = vp.out_dimensions();
         let content = vec2(fw.max(2) as f32, fh.max(2) as f32);
@@ -752,7 +755,13 @@ impl FuwApp {
         } else {
             None
         };
-        reconstruct::plan_reconstruction(fw.max(2), fh.max(2), zoomed_roi, &self.settings)
+        reconstruct::plan_reconstruction(
+            fw.max(2),
+            fh.max(2),
+            zoomed_roi,
+            &self.settings,
+            pisa_ready,
+        )
     }
 
     fn trigger_reconstruct(&mut self, ctx: &egui::Context) {
@@ -767,15 +776,27 @@ impl FuwApp {
         let Some(frame) = vp.current_frame().cloned() else {
             return;
         };
-        // Restore instantly if this exact frame was already reconstructed cleanly!
-        if self.reconstruct.restore_for_frame(frame.seq).is_some() {
+
+        let ppp = ctx.pixels_per_point();
+        let mut plan = self.current_reconstruct_plan(ppp);
+
+        // Restore instantly if this exact frame + model was already reconstructed cleanly!
+        if self
+            .reconstruct
+            .restore_for_frame_model(frame.seq, plan.model)
+            .is_some()
+        {
             self.compare_active = true;
             return;
         }
 
-        let ppp = ctx.pixels_per_point();
-        let mut plan = self.current_reconstruct_plan(ppp);
         if !self.ai_upscaler.is_model_installed(plan.model) {
+            if plan.model == reconstruct::RECONSTRUCT_DIFFUSION_MODEL {
+                self.enqueue_model_downloads(vec![reconstruct::RECONSTRUCT_DIFFUSION_MODEL], ctx);
+                self.toasts
+                    .push(self.lang.t().ai_badge_downloading, ToastKind::Info);
+                return;
+            }
             let alt = if plan.model == reconstruct::RECONSTRUCT_QUALITY_MODEL {
                 reconstruct::RECONSTRUCT_FAST_MODEL
             } else {
@@ -1989,7 +2010,10 @@ impl FuwApp {
                 let rec_plan = self.current_reconstruct_plan(ppp);
                 let models_ready = self
                     .ai_upscaler
-                    .is_model_installed(reconstruct::RECONSTRUCT_QUALITY_MODEL)
+                    .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL)
+                    || self
+                        .ai_upscaler
+                        .is_model_installed(reconstruct::RECONSTRUCT_QUALITY_MODEL)
                     || self
                         .ai_upscaler
                         .is_model_installed(reconstruct::RECONSTRUCT_FAST_MODEL);
@@ -2081,6 +2105,11 @@ impl FuwApp {
                         self.compare_hold_original,
                         hud_alpha > 0.1,
                     );
+                    if let Some(m) = cmp_act.set_reconstruct_mode {
+                        self.settings.reconstruct_mode = m;
+                        self.settings.save();
+                        self.trigger_reconstruct(ctx);
+                    }
                     if cmp_act.toggle_wipe {
                         self.compare_wipe_mode = !self.compare_wipe_mode;
                     }
@@ -2373,11 +2402,15 @@ impl eframe::App for FuwApp {
                     && !self.reconstruct.is_busy()
                     && ps.elapsed() >= Duration::from_millis(700)
                 {
+                    let pisa_ready = self
+                        .ai_upscaler
+                        .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL);
                     let plan = reconstruct::plan_reconstruction(
                         frame.width,
                         frame.height,
                         None,
                         &self.settings,
+                        pisa_ready,
                     );
                     self.reconstruct.maybe_prewarm(plan.model);
                 } else if self.settings.reconstruct_prewarm

@@ -5,7 +5,7 @@ use eframe::egui::{
     StrokeKind,
 };
 
-use crate::ai_upscaler::{self, is_model_installed_at, model_path, model_spec, DownloadStatus};
+use crate::ai_upscaler::{self, is_model_installed, model_spec, DownloadStatus};
 use crate::i18n::{Language, Texts};
 use crate::media::{format_size, MediaItem};
 use crate::settings::{AiModelId, AppSettings, ReconstructMode, StoryboardDensity, UpscaleMode, VideoEnhanceMode};
@@ -406,8 +406,9 @@ fn render_tab_body(
                         &mut settings.reconstruct_mode,
                         &[
                             (ReconstructMode::Auto, t.reconstruct_modes[0]),
-                            (ReconstructMode::Quality, t.reconstruct_modes[1]),
-                            (ReconstructMode::Fast, t.reconstruct_modes[2]),
+                            (ReconstructMode::SceneDiffusion, t.reconstruct_modes[1]),
+                            (ReconstructMode::Quality, t.reconstruct_modes[2]),
+                            (ReconstructMode::Fast, t.reconstruct_modes[3]),
                         ],
                     ) {
                         act.settings_changed = true;
@@ -447,13 +448,15 @@ fn render_tab_body(
                         }
                     });
                 });
-                if settings.reconstruct_ms_per_tile_ultrasharp > 0.0
+                if settings.reconstruct_ms_per_tile_pisa > 0.0
+                    || settings.reconstruct_ms_per_tile_ultrasharp > 0.0
                     || settings.reconstruct_ms_per_tile_plksr > 0.0
                 {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
-                            "Calibrated: UltraSharp V2 {:.0} ms/tile · RealPLKSR {:.0} ms/tile",
+                            "Calibrated: PiSA-SR {:.0} · UltraSharp V2 {:.0} · RealPLKSR {:.0} ms/tile",
+                            settings.reconstruct_ms_per_tile_pisa,
                             settings.reconstruct_ms_per_tile_ultrasharp,
                             settings.reconstruct_ms_per_tile_plksr
                         ))
@@ -510,9 +513,7 @@ fn render_tab_body(
 
                 for &m in &AiModelId::ALL {
                     let spec = model_spec(m);
-                    let installed = model_path(m)
-                        .map(|p| is_model_installed_at(&p))
-                        .unwrap_or(false);
+                    let installed = is_model_installed(m);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(t.ai_model_name(m))

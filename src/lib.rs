@@ -10,6 +10,7 @@ pub mod image_loader;
 pub mod gl_renderer;
 pub mod mailbox;
 pub mod media;
+pub mod pisa_diffusion;
 pub mod reconstruct;
 pub mod scrub_preview;
 pub mod settings;

@@ -65,10 +65,12 @@ impl VideoEnhanceMode {
 /// Strategy for paused-frame high-power AI scene reconstruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReconstructMode {
-    /// Automatically chooses between Quality (UltraSharp V2 · DAT2) and Fast (RealPLKSR) to meet the time budget.
+    /// Automatically chooses Scene AI (PiSA-SR) when installed, or Sharp/Fast within the time budget.
     #[default]
     Auto,
-    /// Prefer 4x-UltraSharp V2 (DAT2) maximum structural reconstruction quality.
+    /// Prefer 1-step PiSA-SR generative diffusion to reconstruct natural skin, anatomy, animals & foliage.
+    SceneDiffusion,
+    /// Prefer 4x-UltraSharp V2 (DAT2) maximum structural / crisp text reconstruction quality.
     Quality,
     /// Prefer 4xNomosWebPhoto RealPLKSR fast pure-convolution restoration.
     Fast,
@@ -78,6 +80,7 @@ impl ReconstructMode {
     fn as_str(self) -> &'static str {
         match self {
             ReconstructMode::Auto => "auto",
+            ReconstructMode::SceneDiffusion => "scene_diffusion",
             ReconstructMode::Quality => "quality",
             ReconstructMode::Fast => "fast",
         }
@@ -85,6 +88,7 @@ impl ReconstructMode {
 
     fn from_str_lossy(s: &str) -> Self {
         match s {
+            "scene_diffusion" => ReconstructMode::SceneDiffusion,
             "quality" => ReconstructMode::Quality,
             "fast" => ReconstructMode::Fast,
             _ => ReconstructMode::Auto,
@@ -131,10 +135,11 @@ pub enum AiModelId {
     SuperScaleSpan1x,
     RealWebPhotoDat2_4x,
     NomosWebPhotoPlksr4x,
+    PisaSrDiffusion,
 }
 
 impl AiModelId {
-    pub const ALL: [AiModelId; 7] = [
+    pub const ALL: [AiModelId; 8] = [
         AiModelId::ClearReality4x,
         AiModelId::RealEsrGeneral4x,
         AiModelId::UltraSharpV2_4x,
@@ -142,6 +147,7 @@ impl AiModelId {
         AiModelId::NomosCompact2x,
         AiModelId::SuperScaleSpan1x,
         AiModelId::NomosWebPhotoPlksr4x,
+        AiModelId::PisaSrDiffusion,
     ];
 
     pub const IMAGE_MODELS: [AiModelId; 3] = [
@@ -157,7 +163,8 @@ impl AiModelId {
         AiModelId::ClearReality4x,
     ];
 
-    pub const RECONSTRUCT_MODELS: [AiModelId; 2] = [
+    pub const RECONSTRUCT_MODELS: [AiModelId; 3] = [
+        AiModelId::PisaSrDiffusion,
         AiModelId::NomosWebPhotoPlksr4x,
         AiModelId::UltraSharpV2_4x,
     ];
@@ -172,6 +179,7 @@ impl AiModelId {
             AiModelId::SuperScaleSpan1x => "superscale_span_1x",
             AiModelId::RealWebPhotoDat2_4x => "realwebphoto_v4_dat2_4x",
             AiModelId::NomosWebPhotoPlksr4x => "nomoswebphoto_realplksr_4x",
+            AiModelId::PisaSrDiffusion => "pisa_sr_diffusion",
         }
     }
 
@@ -185,6 +193,7 @@ impl AiModelId {
             "superscale_span_1x" => AiModelId::SuperScaleSpan1x,
             "realwebphoto_v4_dat2_4x" => AiModelId::RealWebPhotoDat2_4x,
             "nomoswebphoto_realplksr_4x" => AiModelId::NomosWebPhotoPlksr4x,
+            "pisa_sr_diffusion" => AiModelId::PisaSrDiffusion,
             _ => default,
         }
     }
@@ -216,6 +225,7 @@ pub struct AppSettings {
     pub reconstruct_ms_per_tile_dat2: f32,
     pub reconstruct_ms_per_tile_plksr: f32,
     pub reconstruct_ms_per_tile_ultrasharp: f32,
+    pub reconstruct_ms_per_tile_pisa: f32,
 
     pub scrub_density: StoryboardDensity,
     pub scrub_disk_cache: bool,
@@ -241,6 +251,7 @@ impl Default for AppSettings {
             reconstruct_ms_per_tile_dat2: 0.0,
             reconstruct_ms_per_tile_plksr: 0.0,
             reconstruct_ms_per_tile_ultrasharp: 0.0,
+            reconstruct_ms_per_tile_pisa: 0.0,
 
             scrub_density: StoryboardDensity::Standard,
             scrub_disk_cache: false,
@@ -286,7 +297,13 @@ impl AppSettings {
             self.reconstruct_ms_per_tile_ultrasharp,
             def.reconstruct_ms_per_tile_ultrasharp,
             0.0,
-            10_000.0,
+            60_000.0,
+        );
+        self.reconstruct_ms_per_tile_pisa = clamp_finite(
+            self.reconstruct_ms_per_tile_pisa,
+            def.reconstruct_ms_per_tile_pisa,
+            0.0,
+            60_000.0,
         );
         self
     }
@@ -296,6 +313,7 @@ impl AppSettings {
             AiModelId::RealWebPhotoDat2_4x => self.reconstruct_ms_per_tile_dat2,
             AiModelId::NomosWebPhotoPlksr4x => self.reconstruct_ms_per_tile_plksr,
             AiModelId::UltraSharpV2_4x => self.reconstruct_ms_per_tile_ultrasharp,
+            AiModelId::PisaSrDiffusion => self.reconstruct_ms_per_tile_pisa,
             _ => 0.0,
         };
         (v > 0.0).then_some(v)
@@ -309,6 +327,7 @@ impl AppSettings {
             AiModelId::RealWebPhotoDat2_4x => &mut self.reconstruct_ms_per_tile_dat2,
             AiModelId::NomosWebPhotoPlksr4x => &mut self.reconstruct_ms_per_tile_plksr,
             AiModelId::UltraSharpV2_4x => &mut self.reconstruct_ms_per_tile_ultrasharp,
+            AiModelId::PisaSrDiffusion => &mut self.reconstruct_ms_per_tile_pisa,
             _ => return,
         };
         *slot = if *slot <= 0.0 {
@@ -316,7 +335,7 @@ impl AppSettings {
         } else {
             *slot * 0.7 + measured_ms * 0.3
         }
-        .clamp(1.0, 10_000.0);
+        .clamp(1.0, 60_000.0);
     }
 
     pub fn to_json_string(&self) -> String {
@@ -335,6 +354,7 @@ impl AppSettings {
             "reconstruct_ms_per_tile_dat2": s.reconstruct_ms_per_tile_dat2,
             "reconstruct_ms_per_tile_plksr": s.reconstruct_ms_per_tile_plksr,
             "reconstruct_ms_per_tile_ultrasharp": s.reconstruct_ms_per_tile_ultrasharp,
+            "reconstruct_ms_per_tile_pisa": s.reconstruct_ms_per_tile_pisa,
             "scrub_density": s.scrub_density.as_str(),
             "scrub_disk_cache": s.scrub_disk_cache,
             "scrub_live_canvas": s.scrub_live_canvas,
@@ -395,6 +415,12 @@ impl AppSettings {
             .and_then(|v| v.as_f64())
         {
             s.reconstruct_ms_per_tile_ultrasharp = v as f32;
+        }
+        if let Some(v) = val
+            .get("reconstruct_ms_per_tile_pisa")
+            .and_then(|v| v.as_f64())
+        {
+            s.reconstruct_ms_per_tile_pisa = v as f32;
         }
         if let Some(sd) = val.get("scrub_density").and_then(|v| v.as_str()) {
             s.scrub_density = StoryboardDensity::from_str_lossy(sd);
@@ -484,6 +510,7 @@ mod tests {
             reconstruct_ms_per_tile_dat2: 395.5,
             reconstruct_ms_per_tile_plksr: 92.0,
             reconstruct_ms_per_tile_ultrasharp: 410.0,
+            reconstruct_ms_per_tile_pisa: 79.5,
             scrub_density: StoryboardDensity::Dense,
             scrub_disk_cache: true,
             scrub_live_canvas: false,

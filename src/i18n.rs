@@ -163,6 +163,8 @@ pub struct Texts {
     pub compare_reconstructed_prefix: &'static str,
     pub compare_wipe_btn: &'static str,
     pub compare_full_btn: &'static str,
+    pub compare_scene_ai_btn: &'static str,
+    pub compare_sharp_btn: &'static str,
     pub compare_hold_original_hint: &'static str,
     pub save_png_btn: &'static str,
     pub discard_btn: &'static str,
@@ -235,7 +237,7 @@ pub struct Texts {
     pub option_ai_label: &'static str,
     pub option_ai_desc: &'static str,
     pub ai_model_label: &'static str,
-    pub ai_models: [&'static str; 8],
+    pub ai_models: [&'static str; 9],
     pub ai_threshold_label: &'static str,
     pub settings_video_heading: &'static str,
     pub option_video_off_desc: &'static str,
@@ -252,7 +254,7 @@ pub struct Texts {
     // Reconstruct & Scrubbing settings
     pub settings_reconstruct_heading: &'static str,
     pub reconstruct_mode_label: &'static str,
-    pub reconstruct_modes: [&'static str; 3],
+    pub reconstruct_modes: [&'static str; 4],
     pub reconstruct_mode_desc: &'static str,
     pub reconstruct_budget_label: &'static str,
     pub reconstruct_prewarm_label: &'static str,
@@ -304,14 +306,16 @@ impl Texts {
             AiModelId::SuperScaleSpan1x => self.ai_models[5],
             AiModelId::RealWebPhotoDat2_4x => self.ai_models[6],
             AiModelId::NomosWebPhotoPlksr4x => self.ai_models[7],
+            AiModelId::PisaSrDiffusion => self.ai_models[8],
         }
     }
 
     pub fn reconstruct_mode_name(&self, m: ReconstructMode) -> &'static str {
         match m {
             ReconstructMode::Auto => self.reconstruct_modes[0],
-            ReconstructMode::Quality => self.reconstruct_modes[1],
-            ReconstructMode::Fast => self.reconstruct_modes[2],
+            ReconstructMode::SceneDiffusion => self.reconstruct_modes[1],
+            ReconstructMode::Quality => self.reconstruct_modes[2],
+            ReconstructMode::Fast => self.reconstruct_modes[3],
         }
     }
 
@@ -405,6 +409,8 @@ pub const EN_TEXTS: Texts = Texts {
     compare_reconstructed_prefix: "Reconstructed",
     compare_wipe_btn: "Split wipe (X)",
     compare_full_btn: "Full view (X)",
+    compare_scene_ai_btn: "Scene AI",
+    compare_sharp_btn: "Sharp",
     compare_hold_original_hint: "Hold C for original",
     save_png_btn: "Save PNG (Ctrl+S)",
     discard_btn: "Discard (Esc)",
@@ -491,6 +497,7 @@ pub const EN_TEXTS: Texts = Texts {
         "1x-SuperScale SPAN (Decompress 1× · 1.6 MB)",
         "4x-RealWebPhoto v4 DAT2 (Quality Restore · 48.8 MB)",
         "4x-NomosWebPhoto RealPLKSR (Fast Restore · 29.9 MB)",
+        "PiSA-SR Scene Diffusion (People/Animals/Scenes · 1.8 GB)",
     ],
     ai_threshold_label: "Trigger zoom",
     settings_video_heading: "Real-Time Video Enhancement",
@@ -507,8 +514,8 @@ pub const EN_TEXTS: Texts = Texts {
 
     settings_reconstruct_heading: "Paused-Frame AI Scene Reconstruction",
     reconstruct_mode_label: "Governor strategy",
-    reconstruct_modes: ["Auto", "Quality (UltraSharp V2)", "Fast (RealPLKSR)"],
-    reconstruct_mode_desc: "Auto selects UltraSharp V2 (DAT2) when the crop/frame fits inside your budget, and smoothly switches to RealPLKSR on HD/4K frames.",
+    reconstruct_modes: ["Auto", "Scene AI (PiSA-SR)", "Sharp (UltraSharp V2)", "Fast (RealPLKSR)"],
+    reconstruct_mode_desc: "Auto uses PiSA-SR generative diffusion when downloaded (best for people, animals & blurred scenes), or Sharp/Fast for text & clean sources.",
     reconstruct_budget_label: "Target time budget",
     reconstruct_prewarm_label: "Prewarm session when paused",
     reconstruct_prewarm_desc: "Quietly loads & compiles the installed model after 700 ms pause so clicking Reconstruct feels instant.",
@@ -653,6 +660,8 @@ pub const ES_TEXTS: Texts = Texts {
     compare_reconstructed_prefix: "Reconstruido",
     compare_wipe_btn: "Cortinilla (X)",
     compare_full_btn: "Vista completa (X)",
+    compare_scene_ai_btn: "IA Escena",
+    compare_sharp_btn: "Nítido",
     compare_hold_original_hint: "Mantén C para ver original",
     save_png_btn: "Guardar PNG (Ctrl+S)",
     discard_btn: "Descartar (Esc)",
@@ -739,6 +748,7 @@ pub const ES_TEXTS: Texts = Texts {
         "1x-SuperScale SPAN (Descomprimir 1× · 1,6 MB)",
         "4x-RealWebPhoto v4 DAT2 (Máxima restauración · 48,8 MB)",
         "4x-NomosWebPhoto RealPLKSR (Restauración rápida · 29,9 MB)",
+        "Difusión de Escena PiSA-SR (Personas/Animales/Escenas · 1,8 GB)",
     ],
     ai_threshold_label: "Activar al zoom",
     settings_video_heading: "Mejora de vídeo en tiempo real",
@@ -755,8 +765,8 @@ pub const ES_TEXTS: Texts = Texts {
 
     settings_reconstruct_heading: "Reconstrucción IA de escena (en pausa)",
     reconstruct_mode_label: "Modo del selector",
-    reconstruct_modes: ["Auto", "Calidad (UltraSharp V2)", "Rápido (RealPLKSR)"],
-    reconstruct_mode_desc: "Auto usa UltraSharp V2 (DAT2) si entra en tu tiempo objetivo, y cambia a RealPLKSR en HD/4K.",
+    reconstruct_modes: ["Auto", "IA Escena (PiSA-SR)", "Nítido (UltraSharp V2)", "Rápido (RealPLKSR)"],
+    reconstruct_mode_desc: "Auto usa difusión generativa PiSA-SR si está descargada (ideal para personas, animales y baja calidad), o Nítido/Rápido para texto y escenas limpias.",
     reconstruct_budget_label: "Tiempo máx. objetivo",
     reconstruct_prewarm_label: "Precalentar modelo al pausar",
     reconstruct_prewarm_desc: "Compila el modelo en DirectML tras 700 ms en pausa para responder al instante.",

@@ -13,7 +13,7 @@ use crate::i18n::{Language, Texts};
 use crate::media::format_time;
 use crate::reconstruct::{ReconstructPlan, ReconstructProgress, ReconstructResult};
 use crate::scrub_preview::{PreviewFrame, ScrubStats};
-use crate::settings::{AiModelId, AppSettings, UpscaleMode, VideoEnhanceMode};
+use crate::settings::{AiModelId, AppSettings, ReconstructMode, UpscaleMode, VideoEnhanceMode};
 use crate::theme::{self, Icon};
 use crate::ui::seek_bar::{self, PreviewCardAnimState};
 use crate::ui::widgets::{
@@ -402,7 +402,7 @@ pub fn render_video_hud(
                                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                                 .frame(theme::popover_frame())
                                 .show(|ui| {
-                                    ui.set_min_width(250.0);
+                                    ui.set_min_width(270.0);
                                     ui.label(
                                         RichText::new(t.reconstruct_download_title)
                                             .font(theme::font_semibold(13.0))
@@ -420,6 +420,21 @@ pub fn render_video_hud(
                                             RichText::new(t.ai_badge_downloading).color(theme::AI_2),
                                         );
                                     } else {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Scene AI · PiSA-SR · 1.8 GB")
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(theme::AI),
+                                            )
+                                            .clicked()
+                                        {
+                                            act.download_reconstruct_models =
+                                                Some(vec![AiModelId::PisaSrDiffusion]);
+                                            ui.close();
+                                        }
+                                        ui.add_space(4.0);
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -835,6 +850,7 @@ pub struct CompareOverlayActions {
     pub toggle_wipe: bool,
     pub save_png: bool,
     pub discard: bool,
+    pub set_reconstruct_mode: Option<ReconstructMode>,
 }
 
 /// Interactive split-wipe handle, top corner chips & action pill during AI Compare mode.
@@ -868,6 +884,7 @@ pub fn render_compare_overlay(
             });
     }
     let model_tag = match res.model {
+        AiModelId::PisaSrDiffusion => "PiSA-SR",
         AiModelId::RealWebPhotoDat2_4x => "DAT2",
         AiModelId::NomosWebPhotoPlksr4x => "RealPLKSR",
         AiModelId::UltraSharpV2_4x => "UltraSharp V2",
@@ -950,10 +967,36 @@ pub fn render_compare_overlay(
     };
     egui::Area::new(Id::unique("cmp_action_pill"))
         .order(Order::Middle)
-        .fixed_pos(pos2(canvas_rect.center().x - 195.0, bar_y))
+        .fixed_pos(pos2(canvas_rect.center().x, bar_y))
+        .pivot(Align2::CENTER_TOP)
         .show(ctx, |ui| {
             theme::glass_frame(14).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let is_diff = res.model == AiModelId::PisaSrDiffusion;
+                    let is_sharp = res.model == AiModelId::UltraSharpV2_4x;
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(t.compare_scene_ai_btn).color(
+                                if is_diff { Color32::WHITE } else { theme::TEXT_MID },
+                            ))
+                            .fill(if is_diff { theme::AI } else { theme::SURFACE_2 }),
+                        )
+                        .clicked()
+                    {
+                        act.set_reconstruct_mode = Some(ReconstructMode::SceneDiffusion);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(t.compare_sharp_btn).color(
+                                if is_sharp { Color32::WHITE } else { theme::TEXT_MID },
+                            ))
+                            .fill(if is_sharp { theme::ACCENT } else { theme::SURFACE_2 }),
+                        )
+                        .clicked()
+                    {
+                        act.set_reconstruct_mode = Some(ReconstructMode::Quality);
+                    }
+                    ui.separator();
                     let mode_lbl = if wipe_mode {
                         t.compare_full_btn
                     } else {

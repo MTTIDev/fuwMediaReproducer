@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -29,12 +29,15 @@ use ort::session::Session;
 
 use crate::ai_tiling::{self, plan_tiles};
 use crate::ai_upscaler::{
-    is_model_installed_at, load_session_with_opts, model_path, model_spec, SessionOpts,
+    is_model_installed, load_session_with_opts, model_component_paths, model_spec, SessionOpts,
 };
+use crate::pisa_diffusion::{self, PisaSession};
 use crate::settings::{AiModelId, AppSettings, ReconstructMode};
 use crate::video_ai::video_frame_to_rgba;
 use crate::video_player::VideoFrame;
 
+/// Generative 1-step scene diffusion bundle (`PiSA-Lite`: encoder + denoiser + decoder).
+pub const RECONSTRUCT_DIFFUSION_MODEL: AiModelId = AiModelId::PisaSrDiffusion;
 /// Primary quality model used for paused-frame reconstruction (`4x-UltraSharpV2` DAT2).
 pub const RECONSTRUCT_QUALITY_MODEL: AiModelId = AiModelId::UltraSharpV2_4x;
 /// Primary fast full-frame model used for paused-frame reconstruction (`4xNomosWebPhoto_RealPLKSR`).
@@ -63,7 +66,8 @@ pub struct ReconstructPlan {
 impl ReconstructPlan {
     pub fn tier_tag(&self) -> &'static str {
         match self.model {
-            AiModelId::UltraSharpV2_4x => "Quality (UltraSharp V2 · DAT2)",
+            AiModelId::PisaSrDiffusion => "Scene AI (PiSA-SR)",
+            AiModelId::UltraSharpV2_4x => "Sharp (UltraSharp V2 · DAT2)",
             AiModelId::NomosWebPhotoPlksr4x => "Fast (RealPLKSR)",
             AiModelId::RealWebPhotoDat2_4x => "Quality (DAT2)",
             _ => "AI 4x",
@@ -73,6 +77,7 @@ impl ReconstructPlan {
 
 fn default_ms_per_tile(model: AiModelId) -> f32 {
     match model {
+        AiModelId::PisaSrDiffusion => 85.0,
         AiModelId::UltraSharpV2_4x => 390.0,
         AiModelId::RealWebPhotoDat2_4x => 398.0,
         AiModelId::NomosWebPhotoPlksr4x => 252.0,
@@ -95,12 +100,13 @@ fn even_capped_dims(w: u32, h: u32, max_long_side: u32) -> [u32; 2] {
     [ew, eh]
 }
 
-/// Plans model selection, ROI, optional mild downscale, and tile estimate for a paused frame.
+/// Plans model selection, ROI, optional target dims, and tile estimate for a paused frame.
 pub fn plan_reconstruction(
     frame_w: u32,
     frame_h: u32,
     zoomed_roi: Option<[u32; 4]>,
     settings: &AppSettings,
+    pisa_installed: bool,
 ) -> ReconstructPlan {
     let roi = zoomed_roi.unwrap_or([0, 0, frame_w, frame_h]);
     let rw = roi[2].clamp(2, frame_w.max(2));
@@ -113,6 +119,9 @@ pub fn plan_reconstruction(
     ];
 
     let budget = settings.reconstruct_budget_secs.clamp(2.0, 8.0);
+    let ms_pisa = settings
+        .ms_per_tile_for(RECONSTRUCT_DIFFUSION_MODEL)
+        .unwrap_or_else(|| default_ms_per_tile(RECONSTRUCT_DIFFUSION_MODEL));
     let ms_quality = settings
         .ms_per_tile_for(RECONSTRUCT_QUALITY_MODEL)
         .unwrap_or_else(|| default_ms_per_tile(RECONSTRUCT_QUALITY_MODEL));
@@ -134,8 +143,28 @@ pub fn plan_reconstruction(
             est_secs,
         }
     };
+    let make_pisa_plan = || {
+        let spec = model_spec(RECONSTRUCT_DIFFUSION_MODEL);
+        let target_dims = pisa_diffusion::plan_pisa_output_dims(rw, rh, budget, ms_pisa);
+        let tiles = pisa_diffusion::plan_pisa_tiles(target_dims[0], target_dims[1])
+            .len()
+            .max(1);
+        let est_secs = (tiles as f32 * ms_pisa) / 1000.0 + 0.12;
+        ReconstructPlan {
+            model: RECONSTRUCT_DIFFUSION_MODEL,
+            roi,
+            pre_scale_dims: target_dims,
+            tile_in: spec.tile_in,
+            tile_pad: spec.tile_pad,
+            tile_count: tiles,
+            est_secs,
+        }
+    };
 
     match settings.reconstruct_mode {
+        ReconstructMode::SceneDiffusion => {
+            return make_pisa_plan();
+        }
         ReconstructMode::Quality => {
             let dims = even_capped_dims(rw, rh, max_in_long);
             return make_plan(RECONSTRUCT_QUALITY_MODEL, dims, ms_quality);
@@ -144,7 +173,11 @@ pub fn plan_reconstruction(
             let dims = even_capped_dims(rw, rh, max_in_long);
             return make_plan(RECONSTRUCT_FAST_MODEL, dims, ms_fast);
         }
-        ReconstructMode::Auto => {}
+        ReconstructMode::Auto => {
+            if pisa_installed {
+                return make_pisa_plan();
+            }
+        }
     }
 
     // 1. Native ROI / frame with Quality DAT2 if within budget (and <= 2048 long side).
@@ -217,13 +250,13 @@ pub struct ReconstructProgress {
 enum WorkerCommand {
     Prewarm {
         model: AiModelId,
-        model_path: PathBuf,
+        model_paths: Vec<PathBuf>,
     },
     Run {
         gen: u64,
         frame: VideoFrame,
         plan: ReconstructPlan,
-        model_path: PathBuf,
+        model_paths: Vec<PathBuf>,
     },
     Release,
     Shutdown,
@@ -349,8 +382,8 @@ pub struct ReconstructEngine {
     active_backend: Option<&'static str>,
     progress: Option<ReconstructProgress>,
     active: Option<ReconstructResult>,
-    cache: HashMap<u64, ReconstructResult>,
-    cache_order: Vec<u64>,
+    cache: HashMap<(u64, AiModelId), ReconstructResult>,
+    cache_order: Vec<(u64, AiModelId)>,
     last_error: Option<String>,
     pending_calibration: Option<(AiModelId, f32)>,
     seq_counter: u64,
@@ -430,10 +463,10 @@ impl ReconstructEngine {
     }
 
     fn insert_cache(&mut self, res: ReconstructResult) {
-        let fseq = res.frame_seq;
-        self.cache.insert(fseq, res);
-        self.cache_order.retain(|&id| id != fseq);
-        self.cache_order.push(fseq);
+        let key = (res.frame_seq, res.model);
+        self.cache.insert(key, res);
+        self.cache_order.retain(|&id| id != key);
+        self.cache_order.push(key);
         while self.cache_order.len() > MAX_CACHED_RESULTS {
             let old = self.cache_order.remove(0);
             self.cache.remove(&old);
@@ -457,26 +490,26 @@ impl ReconstructEngine {
         {
             return;
         }
-        let Some(path) = model_path(model) else {
-            return;
-        };
-        if !is_model_installed_at(&path) {
+        if !is_model_installed(model) {
             return;
         }
+        let Some(paths) = model_component_paths(model) else {
+            return;
+        };
         self.prewarm_requested = Some(model);
         self.queue.post_prewarm(WorkerCommand::Prewarm {
             model,
-            model_path: path,
+            model_paths: paths,
         });
     }
 
     pub fn start(&mut self, frame: VideoFrame, plan: ReconstructPlan) -> Result<(), String> {
-        let Some(path) = model_path(plan.model) else {
-            return Err("Models directory unavailable".into());
-        };
-        if !is_model_installed_at(&path) {
+        if !is_model_installed(plan.model) {
             return Err("Model not downloaded".into());
         }
+        let Some(paths) = model_component_paths(plan.model) else {
+            return Err("Models directory unavailable".into());
+        };
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.last_error = None;
         self.progress = None;
@@ -485,7 +518,7 @@ impl ReconstructEngine {
             gen,
             frame,
             plan,
-            model_path: path,
+            model_paths: paths,
         });
         Ok(())
     }
@@ -518,7 +551,34 @@ impl ReconstructEngine {
     }
 
     pub fn restore_for_frame(&mut self, frame_seq: u64) -> Option<&ReconstructResult> {
-        if let Some(res) = self.cache.get(&frame_seq).cloned() {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|r| r.frame_seq == frame_seq)
+        {
+            return self.active.as_ref();
+        }
+        if let Some(key) = self
+            .cache_order
+            .iter()
+            .rev()
+            .find(|&&(s, _)| s == frame_seq)
+            .copied()
+        {
+            if let Some(res) = self.cache.get(&key).cloned() {
+                self.active = Some(res);
+                return self.active.as_ref();
+            }
+        }
+        None
+    }
+
+    pub fn restore_for_frame_model(
+        &mut self,
+        frame_seq: u64,
+        model: AiModelId,
+    ) -> Option<&ReconstructResult> {
+        if let Some(res) = self.cache.get(&(frame_seq, model)).cloned() {
             self.active = Some(res);
             self.active.as_ref()
         } else {
@@ -527,7 +587,7 @@ impl ReconstructEngine {
     }
 
     pub fn has_cached(&self, frame_seq: u64) -> bool {
-        self.cache.contains_key(&frame_seq)
+        self.cache_order.iter().any(|&(s, _)| s == frame_seq)
     }
 
     pub fn active(&self) -> Option<&ReconstructResult> {
@@ -566,15 +626,61 @@ impl Drop for ReconstructEngine {
     }
 }
 
-struct CachedSession {
+struct CachedTiledSession {
     model: AiModelId,
-    path: PathBuf,
+    paths: Vec<PathBuf>,
     tile_in: u32,
     session: Session,
     backend: &'static str,
 }
 
-fn load_tuned_session(model: AiModelId, model_path: &Path) -> Result<CachedSession, String> {
+enum CachedBackend {
+    Tiled(CachedTiledSession),
+    Pisa {
+        paths: Vec<PathBuf>,
+        session: PisaSession,
+    },
+}
+
+impl CachedBackend {
+    fn matches(&self, model: AiModelId, paths: &[PathBuf], tile_in: Option<u32>) -> bool {
+        match self {
+            CachedBackend::Pisa { paths: cp, .. } => {
+                model == AiModelId::PisaSrDiffusion && cp.as_slice() == paths
+            }
+            CachedBackend::Tiled(cs) => {
+                cs.model == model
+                    && cs.paths.as_slice() == paths
+                    && tile_in.is_none_or(|t| cs.tile_in == t)
+            }
+        }
+    }
+
+    fn backend(&self) -> &'static str {
+        match self {
+            CachedBackend::Pisa { session, .. } => session.backend,
+            CachedBackend::Tiled(cs) => cs.backend,
+        }
+    }
+}
+
+fn load_tuned_session(
+    model: AiModelId,
+    paths: &[PathBuf],
+    cancel_check: &dyn Fn() -> bool,
+) -> Result<Option<CachedBackend>, String> {
+    if model == AiModelId::PisaSrDiffusion {
+        let Some(pisa) = PisaSession::load(paths, cancel_check)? else {
+            return Ok(None);
+        };
+        return Ok(Some(CachedBackend::Pisa {
+            paths: paths.to_vec(),
+            session: pisa,
+        }));
+    }
+    let Some(primary) = paths.first() else {
+        return Err("Missing ONNX model path".into());
+    };
     let spec = model_spec(model);
     let mut opts = SessionOpts::default();
     if let Some([b, h, w]) = spec.dim_symbols {
@@ -584,14 +690,14 @@ fn load_tuned_session(model: AiModelId, model_path: &Path) -> Result<CachedSessi
             (w.to_string(), spec.tile_in as i64),
         ];
     }
-    let (session, backend) = load_session_with_opts(model_path, &opts)?;
-    Ok(CachedSession {
+    let (session, backend) = load_session_with_opts(primary, &opts)?;
+    Ok(Some(CachedBackend::Tiled(CachedTiledSession {
         model,
-        path: model_path.to_path_buf(),
+        paths: paths.to_vec(),
         tile_in: spec.tile_in,
         session,
         backend,
-    })
+    })))
 }
 
 fn worker_loop(
@@ -601,7 +707,7 @@ fn worker_loop(
     tx: Sender<WorkerEvent>,
     ctx: egui::Context,
 ) {
-    let mut cached: Option<CachedSession> = None;
+    let mut cached: Option<CachedBackend> = None;
     let idle_timeout = Duration::from_secs(IDLE_RELEASE_SECS);
 
     loop {
@@ -615,28 +721,35 @@ fn worker_loop(
             WorkerCommand::Release => {
                 cached = None;
             }
-            WorkerCommand::Prewarm { model, model_path } => {
+            WorkerCommand::Prewarm { model, model_paths } => {
                 let need_reload = cached
                     .as_ref()
-                    .map(|c| c.model != model || c.path != model_path)
+                    .map(|c| !c.matches(model, &model_paths, None))
                     .unwrap_or(true);
                 if need_reload {
+                    // Drop any prior DirectML session BEFORE allocating the next model's VRAM.
                     cached = None;
-                    if let Ok(mut cs) = load_tuned_session(model, &model_path) {
-                        // One tiny dummy pass to compile DirectML fused kernels ahead of click.
-                        let spec = model_spec(model);
-                        let dummy = RgbaImage::new(spec.tile_in, spec.tile_in);
-                        let _ = ai_tiling::run_tiled_inference(
-                            &mut cs.session,
-                            &dummy,
-                            [0, 0, spec.tile_in, spec.tile_in],
-                            spec.tile_in,
-                            spec.tile_pad,
-                            &|| false,
-                            None,
-                        );
-                        let backend = cs.backend;
-                        cached = Some(cs);
+                    if let Ok(Some(mut cb)) = load_tuned_session(model, &model_paths, &|| false) {
+                        match &mut cb {
+                            CachedBackend::Pisa { session, .. } => {
+                                let _ = session.warmup();
+                            }
+                            CachedBackend::Tiled(cs) => {
+                                let spec = model_spec(model);
+                                let dummy = RgbaImage::new(spec.tile_in, spec.tile_in);
+                                let _ = ai_tiling::run_tiled_inference(
+                                    &mut cs.session,
+                                    &dummy,
+                                    [0, 0, spec.tile_in, spec.tile_in],
+                                    spec.tile_in,
+                                    spec.tile_pad,
+                                    &|| false,
+                                    None,
+                                );
+                            }
+                        }
+                        let backend = cb.backend();
+                        cached = Some(cb);
                         let _ = tx.send(WorkerEvent::Prewarmed { model, backend });
                         ctx.request_repaint();
                     }
@@ -646,7 +759,7 @@ fn worker_loop(
                 gen,
                 frame,
                 plan,
-                model_path,
+                model_paths,
             } => {
                 let cancel_check = || generation.load(Ordering::Relaxed) != gen;
                 if cancel_check() {
@@ -655,16 +768,13 @@ fn worker_loop(
 
                 let need_reload = cached
                     .as_ref()
-                    .map(|c| {
-                        c.model != plan.model
-                            || c.path != model_path
-                            || c.tile_in != plan.tile_in
-                    })
+                    .map(|c| !c.matches(plan.model, &model_paths, Some(plan.tile_in)))
                     .unwrap_or(true);
                 if need_reload {
                     cached = None;
-                    match load_tuned_session(plan.model, &model_path) {
-                        Ok(cs) => cached = Some(cs),
+                    match load_tuned_session(plan.model, &model_paths, &cancel_check) {
+                        Ok(Some(cb)) => cached = Some(cb),
+                        Ok(None) => continue,
                         Err(e) => {
                             let _ = tx.send(WorkerEvent::Failed { gen, message: e });
                             if !cancel_check() {
@@ -690,79 +800,125 @@ fn worker_loop(
                 };
 
                 let [rx, ry, rw, rh] = plan.roi;
-                let mut src_img = image::imageops::crop_imm(&full_rgba, rx, ry, rw, rh).to_image();
-                if plan.pre_scale_dims != [rw, rh] {
-                    src_img = image::imageops::resize(
-                        &src_img,
-                        plan.pre_scale_dims[0],
-                        plan.pre_scale_dims[1],
-                        FilterType::CatmullRom,
-                    );
-                }
+                let src_roi = image::imageops::crop_imm(&full_rgba, rx, ry, rw, rh).to_image();
 
                 if cancel_check() {
                     continue;
                 }
 
-                if let Some(cs) = cached.as_mut() {
-                    let crop = [0, 0, src_img.width(), src_img.height()];
-                    let tile_t0 = Instant::now();
-                    let mut on_tile = |done: usize, total: usize, partial: &RgbaImage| {
-                        let elapsed = tile_t0.elapsed().as_secs_f32();
-                        let per_tile = elapsed / done.max(1) as f32;
-                        let eta = per_tile * total.saturating_sub(done) as f32;
-                        let _ = tx.send(WorkerEvent::Progress {
-                            gen,
-                            prog: ReconstructProgress {
-                                done,
-                                total,
-                                eta_secs: eta,
-                                model: plan.model,
-                                roi: plan.roi,
-                                partial: Arc::new(partial.clone()),
-                            },
-                        });
-                        ctx.request_repaint();
-                    };
+                let tile_t0 = Instant::now();
+                let mut on_tile = |done: usize, total: usize, partial: &RgbaImage| {
+                    let elapsed = tile_t0.elapsed().as_secs_f32();
+                    let per_tile = elapsed / done.max(1) as f32;
+                    let eta = per_tile * total.saturating_sub(done) as f32;
+                    let _ = tx.send(WorkerEvent::Progress {
+                        gen,
+                        prog: ReconstructProgress {
+                            done,
+                            total,
+                            eta_secs: eta,
+                            model: plan.model,
+                            roi: plan.roi,
+                            partial: Arc::new(partial.clone()),
+                        },
+                    });
+                    ctx.request_repaint();
+                };
 
-                    match ai_tiling::run_tiled_inference(
-                        &mut cs.session,
-                        &src_img,
-                        crop,
-                        plan.tile_in,
-                        plan.tile_pad,
-                        &cancel_check,
-                        Some(&mut on_tile),
-                    ) {
-                        Ok(Some((out_img, stats))) => {
-                            if !cancel_check() {
-                                let elapsed_secs = t_start.elapsed().as_secs_f32();
-                                let ms_per_tile = if stats.tile_count > 1 {
-                                    stats.mean_steady_ms
-                                } else {
-                                    stats.first_tile_ms
-                                };
-                                let _ = tx.send(WorkerEvent::Done {
-                                    gen,
-                                    res: ReconstructResult {
-                                        seq: 0,
-                                        frame_seq: frame.seq,
-                                        roi: plan.roi,
-                                        model: plan.model,
-                                        scale: stats.scale,
-                                        image: Arc::new(out_img),
-                                        elapsed_secs,
-                                        ms_per_tile,
-                                        backend: cs.backend,
-                                    },
-                                });
+                match cached.as_mut() {
+                    Some(CachedBackend::Pisa { session, .. }) => {
+                        match pisa_diffusion::run_scene(
+                            session,
+                            &src_roi,
+                            plan.pre_scale_dims,
+                            &cancel_check,
+                            Some(&mut on_tile),
+                        ) {
+                            Ok(Some((out_img, stats))) => {
+                                if !cancel_check() {
+                                    let elapsed_secs = t_start.elapsed().as_secs_f32();
+                                    let ms_per_tile = if stats.tile_count > 1 {
+                                        stats.mean_steady_ms
+                                    } else {
+                                        stats.first_tile_ms
+                                    };
+                                    let scale = (out_img.width() as f32 / rw.max(1) as f32)
+                                        .round()
+                                        .max(1.0) as u32;
+                                    let _ = tx.send(WorkerEvent::Done {
+                                        gen,
+                                        res: ReconstructResult {
+                                            seq: 0,
+                                            frame_seq: frame.seq,
+                                            roi: plan.roi,
+                                            model: plan.model,
+                                            scale,
+                                            image: Arc::new(out_img),
+                                            elapsed_secs,
+                                            ms_per_tile,
+                                            backend: session.backend,
+                                        },
+                                    });
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = tx.send(WorkerEvent::Failed { gen, message: e });
                             }
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            let _ = tx.send(WorkerEvent::Failed { gen, message: e });
+                    }
+                    Some(CachedBackend::Tiled(cs)) => {
+                        let src_img = if plan.pre_scale_dims != [rw, rh] {
+                            image::imageops::resize(
+                                &src_roi,
+                                plan.pre_scale_dims[0],
+                                plan.pre_scale_dims[1],
+                                FilterType::CatmullRom,
+                            )
+                        } else {
+                            src_roi
+                        };
+                        let crop = [0, 0, src_img.width(), src_img.height()];
+                        match ai_tiling::run_tiled_inference(
+                            &mut cs.session,
+                            &src_img,
+                            crop,
+                            plan.tile_in,
+                            plan.tile_pad,
+                            &cancel_check,
+                            Some(&mut on_tile),
+                        ) {
+                            Ok(Some((out_img, stats))) => {
+                                if !cancel_check() {
+                                    let elapsed_secs = t_start.elapsed().as_secs_f32();
+                                    let ms_per_tile = if stats.tile_count > 1 {
+                                        stats.mean_steady_ms
+                                    } else {
+                                        stats.first_tile_ms
+                                    };
+                                    let _ = tx.send(WorkerEvent::Done {
+                                        gen,
+                                        res: ReconstructResult {
+                                            seq: 0,
+                                            frame_seq: frame.seq,
+                                            roi: plan.roi,
+                                            model: plan.model,
+                                            scale: stats.scale,
+                                            image: Arc::new(out_img),
+                                            elapsed_secs,
+                                            ms_per_tile,
+                                            backend: cs.backend,
+                                        },
+                                    });
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = tx.send(WorkerEvent::Failed { gen, message: e });
+                            }
                         }
                     }
+                    None => {}
                 }
 
                 if !cancel_check() {
@@ -814,23 +970,32 @@ mod tests {
             ..Default::default()
         };
 
-        let p480_roi = plan_reconstruction(854, 480, Some([0, 0, 480, 270]), &s);
+        // When PiSA-SR is not installed yet, Auto picks Sharp DAT2 / Fast RealPLKSR by resolution & budget.
+        let p480_roi = plan_reconstruction(854, 480, Some([0, 0, 480, 270]), &s, false);
         assert_eq!(p480_roi.model, RECONSTRUCT_QUALITY_MODEL);
         assert_eq!(p480_roi.pre_scale_dims, [480, 270]);
 
-        // 1080p full frame exceeds 4s with Quality DAT2 priors (390 ms/tile @ 256²), so Auto switches cleanly to Fast RealPLKSR (252 ms/tile @ 512²).
-        let p1080 = plan_reconstruction(1920, 1080, None, &s);
+        let p1080 = plan_reconstruction(1920, 1080, None, &s, false);
         assert_eq!(p1080.model, RECONSTRUCT_FAST_MODEL);
         assert_eq!(p1080.pre_scale_dims, [1920, 1080]);
 
-        // Zoomed ROI into 1080p uses Quality DAT2 at native crop!
-        let proi = plan_reconstruction(1920, 1080, Some([400, 200, 640, 480]), &s);
+        let proi = plan_reconstruction(1920, 1080, Some([400, 200, 640, 480]), &s, false);
         assert_eq!(proi.model, RECONSTRUCT_QUALITY_MODEL);
         assert_eq!(proi.pre_scale_dims, [640, 480]);
 
-        // 4K full frame caps long side <= 2048 px so 4x output stays <= 8192 px.
-        let p4k = plan_reconstruction(3840, 2160, None, &s);
+        let p4k = plan_reconstruction(3840, 2160, None, &s, false);
         assert_eq!(p4k.model, RECONSTRUCT_FAST_MODEL);
         assert!(p4k.pre_scale_dims[0].max(p4k.pre_scale_dims[1]) <= 2048);
+
+        // When PiSA-SR is installed, Auto picks SceneDiffusion within budget.
+        let p_diff_roi = plan_reconstruction(854, 480, Some([0, 0, 128, 192]), &s, true);
+        assert_eq!(p_diff_roi.model, RECONSTRUCT_DIFFUSION_MODEL);
+        assert_eq!(p_diff_roi.pre_scale_dims, [512, 768]);
+        assert!(p_diff_roi.est_secs <= 4.0);
+
+        let p_diff_1080 = plan_reconstruction(1920, 1080, None, &s, true);
+        assert_eq!(p_diff_1080.model, RECONSTRUCT_DIFFUSION_MODEL);
+        assert!(p_diff_1080.pre_scale_dims[0] <= 2048);
+        assert!(p_diff_1080.est_secs <= 4.0);
     }
 }

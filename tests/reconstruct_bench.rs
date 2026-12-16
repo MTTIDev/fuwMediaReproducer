@@ -10,8 +10,10 @@ use std::time::Instant;
 
 use fuw_media_reproducer::ai_tiling;
 use fuw_media_reproducer::ai_upscaler::{
-    self, inspect_input_dims, load_session_with_opts, model_path, model_spec, SessionOpts,
+    self, inspect_input_dims, load_session_with_opts, model_component_paths, model_path,
+    model_spec, SessionOpts,
 };
+use fuw_media_reproducer::pisa_diffusion;
 use fuw_media_reproducer::settings::AiModelId;
 use fuw_media_reproducer::video_ai;
 use fuw_media_reproducer::video_player::{ColorMatrix, ColorRange, FrameFormat, VideoFrame};
@@ -244,4 +246,76 @@ fn reconstruct_bench() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore = "Benchmarks production pisa_diffusion::PisaSession on DirectML GPU across 480p/720p/1080p and portrait"]
+fn pisa_scene_bench() {
+    if !ai_upscaler::is_model_installed(AiModelId::PisaSrDiffusion) {
+        let dir = ai_upscaler::models_dir().expect("local models dir");
+        ai_upscaler::download_model_blocking(AiModelId::PisaSrDiffusion, &dir)
+            .expect("download PiSA-SR bundle");
+    }
+    let paths = model_component_paths(AiModelId::PisaSrDiffusion).expect("pisa paths");
+    eprintln!("\nVRAM before PiSA load: [{}]", query_vram_mb());
+    let t_load = Instant::now();
+    let mut sess = pisa_diffusion::PisaSession::load(&paths, &|| false)
+        .expect("load PiSA session")
+        .expect("not canceled");
+    let load_ms = t_load.elapsed().as_secs_f32() * 1000.0;
+    let tw = Instant::now();
+    sess.warmup().expect("PiSA warmup");
+    eprintln!(
+        "PiSA loaded in {load_ms:.0} ms [{}], warmup={:.1} ms, vram=[{}]",
+        sess.backend,
+        tw.elapsed().as_secs_f32() * 1000.0,
+        query_vram_mb()
+    );
+
+    let eval_portrait = PathBuf::from(
+        r"C:\Users\maari\.t3\userdata\providers\antigravity\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\antigravity-acp\brain\7f1bf193-9c0a-4927-aa89-3cd61987d066\scratch\pisa_eval\deg_kodim04.png",
+    );
+    if eval_portrait.exists() {
+        let deg = image::open(&eval_portrait).expect("open deg portrait").to_rgba8();
+        let out_dims = pisa_diffusion::plan_pisa_output_dims(deg.width(), deg.height(), 4.0, 85.0);
+        let (out, stats) = pisa_diffusion::run_scene(&mut sess, &deg, out_dims, &|| false, None)
+            .expect("run_scene")
+            .expect("not canceled");
+        assert_eq!((out.width(), out.height()), (out_dims[0], out_dims[1]));
+        let save_out = eval_portrait.parent().unwrap().join("prod_pisa_kodim04.png");
+        out.save(&save_out).unwrap();
+        eprintln!(
+            "  kodim04 (deg {}x{} -> {}x{}): tiles={}, first={:.1} ms, steady={:.1} ms, total={:.1} ms",
+            deg.width(),
+            deg.height(),
+            out.width(),
+            out.height(),
+            stats.tile_count,
+            stats.first_tile_ms,
+            stats.mean_steady_ms,
+            stats.total_ms
+        );
+    }
+
+    for &(fw, fh) in &[(854u32, 480u32), (1280, 720), (1920, 1080)] {
+        let frame = synthetic_yuv_frame(fw, fh);
+        let rgba = video_ai::video_frame_to_rgba(&frame).expect("yuv->rgba");
+        let dims = pisa_diffusion::plan_pisa_output_dims(fw, fh, 4.0, 85.0);
+        let (out, stats) = pisa_diffusion::run_scene(&mut sess, &rgba, dims, &|| false, None)
+            .expect("run_scene frame")
+            .expect("not canceled");
+        assert_eq!((out.width(), out.height()), (dims[0], dims[1]));
+        assert!(stats.total_ms < 4500.0, "PiSA scene run {fw}x{fh} took {:.0} ms", stats.total_ms);
+        eprintln!(
+            "  {fw}x{fh} -> {}x{}: tiles={}, steady={:.1} ms, total={:.2} s",
+            out.width(),
+            out.height(),
+            stats.tile_count,
+            stats.mean_steady_ms,
+            stats.total_ms / 1000.0
+        );
+    }
+
+    drop(sess);
+    eprintln!("VRAM after dropping PiSA session: [{}]", query_vram_mb());
 }

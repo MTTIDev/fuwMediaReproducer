@@ -35,6 +35,14 @@ pub const BACKEND_CPU: &str = "CPU";
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy)]
+pub struct ModelComponent {
+    pub rel_path: &'static str,
+    pub url: &'static str,
+    pub expected_bytes: u64,
+    pub sha256: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct ModelSpec {
     pub id: AiModelId,
     pub filename: &'static str,
@@ -45,9 +53,25 @@ pub struct ModelSpec {
     pub tile_in: u32,
     pub tile_pad: u32,
     pub dim_symbols: Option<[&'static str; 3]>,
+    pub extra_components: &'static [ModelComponent],
 }
 
-const MODEL_SPECS: [ModelSpec; 8] = [
+const PISA_EXTRA_COMPONENTS: [ModelComponent; 2] = [
+    ModelComponent {
+        rel_path: "pisa_sr/decoder.onnx",
+        url: "https://huggingface.co/AllGPTORG/PiSA-Lite/resolve/main/onnx/decoder.onnx/decoder.onnx",
+        expected_bytes: 99_084_465,
+        sha256: "a6746bd6393309743723b319be38a427e588ab07c5cb4962d4574c45f5495ba7",
+    },
+    ModelComponent {
+        rel_path: "pisa_sr/denoiser.onnx",
+        url: "https://huggingface.co/AllGPTORG/PiSA-Lite/resolve/main/onnx/denoiser.onnx/denoiser.onnx",
+        expected_bytes: 1_732_703_600,
+        sha256: "9523f6f45799ae401c028c55f57f4e067e50486f68f250804e0694d94ffae8a0",
+    },
+];
+
+const MODEL_SPECS: [ModelSpec; 9] = [
     ModelSpec {
         id: AiModelId::ClearReality4x,
         filename: "4x-ClearRealityV1-fp32-opset17.onnx",
@@ -58,6 +82,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: TILE_IN,
         tile_pad: TILE_PAD,
         dim_symbols: None,
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::RealEsrGeneral4x,
@@ -69,6 +94,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: TILE_IN,
         tile_pad: TILE_PAD,
         dim_symbols: None,
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::UltraSharpV2_4x,
@@ -80,6 +106,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: 256,
         tile_pad: 16,
         dim_symbols: Some(["batch_size", "width", "height"]),
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::Span2xFast,
@@ -91,6 +118,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: TILE_IN,
         tile_pad: TILE_PAD,
         dim_symbols: None,
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::NomosCompact2x,
@@ -102,6 +130,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: TILE_IN,
         tile_pad: TILE_PAD,
         dim_symbols: None,
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::SuperScaleSpan1x,
@@ -113,6 +142,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: TILE_IN,
         tile_pad: TILE_PAD,
         dim_symbols: None,
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::RealWebPhotoDat2_4x,
@@ -124,6 +154,7 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: 256,
         tile_pad: 16,
         dim_symbols: Some(["batch_size", "height", "width"]),
+        extra_components: &[],
     },
     ModelSpec {
         id: AiModelId::NomosWebPhotoPlksr4x,
@@ -135,6 +166,19 @@ const MODEL_SPECS: [ModelSpec; 8] = [
         tile_in: 512,
         tile_pad: 16,
         dim_symbols: Some(["", "input_height", "input_width"]),
+        extra_components: &[],
+    },
+    ModelSpec {
+        id: AiModelId::PisaSrDiffusion,
+        filename: "pisa_sr/encoder.onnx",
+        url: "https://huggingface.co/AllGPTORG/PiSA-Lite/resolve/main/onnx/encoder.onnx/encoder.onnx",
+        expected_bytes: 1_900_216_672,
+        sha256: "287c3493e28a2097ee0128ea18a31aa2a14b71bc213c952f97e3d18b2d035fc3",
+        scale: 4,
+        tile_in: 512,
+        tile_pad: 64,
+        dim_symbols: None,
+        extra_components: &PISA_EXTRA_COMPONENTS,
     },
 ];
 
@@ -164,6 +208,39 @@ pub fn models_dir() -> Option<PathBuf> {
 
 pub fn model_path(id: AiModelId) -> Option<PathBuf> {
     models_dir().map(|d| d.join(model_spec(id).filename))
+}
+
+/// Returns all required component descriptor items (primary + any bundle companions) for `id`.
+pub fn model_components(id: AiModelId) -> Vec<ModelComponent> {
+    let spec = model_spec(id);
+    let extra_sum: u64 = spec.extra_components.iter().map(|c| c.expected_bytes).sum();
+    let mut out = Vec::with_capacity(1 + spec.extra_components.len());
+    out.push(ModelComponent {
+        rel_path: spec.filename,
+        url: spec.url,
+        expected_bytes: spec.expected_bytes.saturating_sub(extra_sum),
+        sha256: spec.sha256,
+    });
+    out.extend_from_slice(spec.extra_components);
+    out
+}
+
+/// Returns paths for every required file of `id`.
+pub fn model_component_paths(id: AiModelId) -> Option<Vec<PathBuf>> {
+    let base = models_dir()?;
+    Some(
+        model_components(id)
+            .into_iter()
+            .map(|c| base.join(c.rel_path))
+            .collect(),
+    )
+}
+
+/// Returns `true` when every file required by `id` is installed on disk.
+pub fn is_model_installed(id: AiModelId) -> bool {
+    model_component_paths(id)
+        .map(|paths| !paths.is_empty() && paths.iter().all(|p| is_model_installed_at(p)))
+        .unwrap_or(false)
 }
 
 pub fn is_model_installed_at(path: &Path) -> bool {
@@ -337,9 +414,7 @@ impl AiUpscaler {
     }
 
     pub fn is_model_installed(&self, model: AiModelId) -> bool {
-        model_path(model)
-            .map(|p| is_model_installed_at(&p))
-            .unwrap_or(false)
+        is_model_installed(model)
     }
 
     pub fn start_download(&mut self, model: AiModelId, ctx: &egui::Context) {
@@ -442,11 +517,20 @@ impl Drop for AiUpscaler {
     }
 }
 
-/// Deletes the local `.onnx` file for `model` if present.
+/// Deletes all local `.onnx` files (and empty bundle subdir) for `model` if present.
 pub fn delete_model_file(model: AiModelId) -> Result<(), String> {
-    if let Some(path) = model_path(model) {
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
+    if let Some(paths) = model_component_paths(model) {
+        for p in &paths {
+            if p.exists() {
+                fs::remove_file(p).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(base) = models_dir() {
+            if let Some(parent) = paths.first().and_then(|p| p.parent()) {
+                if parent != base && parent.exists() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
         }
     }
     Ok(())
@@ -520,16 +604,32 @@ fn curl_program() -> &'static str {
     }
 }
 
-fn download_model_with_progress(
-    spec: &ModelSpec,
+fn download_component_with_progress(
+    comp: &ModelComponent,
     dest_dir: &Path,
+    completed_before: u64,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(u64),
-    mut on_verifying: impl FnMut(),
+    on_progress: &mut dyn FnMut(u64),
+    on_verifying: &mut dyn FnMut(),
 ) -> Result<PathBuf, String> {
-    fs::create_dir_all(dest_dir).map_err(|e| format!("create models dir: {e}"))?;
-    let final_path = dest_dir.join(spec.filename);
-    let part_path = dest_dir.join(format!("{}.part", spec.filename));
+    let final_path = dest_dir.join(comp.rel_path);
+    if let Some(parent) = final_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create model dir: {e}"))?;
+    }
+    // Reuse an already-downloaded component if size matches and SHA-256 passes.
+    if let Ok(meta) = fs::metadata(&final_path) {
+        if meta.len() == comp.expected_bytes && comp.expected_bytes > 1024 {
+            on_verifying();
+            if let Ok(existing_sha) = sha256_file_hex(&final_path) {
+                if existing_sha.eq_ignore_ascii_case(comp.sha256) {
+                    on_progress(completed_before.saturating_add(comp.expected_bytes));
+                    return Ok(final_path);
+                }
+            }
+        }
+    }
+
+    let part_path = PathBuf::from(format!("{}.part", final_path.display()));
     let _ = fs::remove_file(&part_path);
 
     let mut cmd = Command::new(curl_program());
@@ -540,13 +640,13 @@ fn download_model_with_progress(
         "--connect-timeout",
         "15",
         "--max-time",
-        "600",
+        "1800",
         "--retry",
         "2",
         "-o",
     ])
     .arg(&part_path)
-    .arg(spec.url)
+    .arg(comp.url)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
@@ -569,7 +669,7 @@ fn download_model_with_progress(
             return Err("Download canceled".into());
         }
         if let Ok(m) = fs::metadata(&part_path) {
-            on_progress(m.len());
+            on_progress(completed_before.saturating_add(m.len()));
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -601,11 +701,11 @@ fn download_model_with_progress(
     let digest = sha256_file_hex(&part_path).inspect_err(|_| {
         let _ = fs::remove_file(&part_path);
     })?;
-    if !digest.eq_ignore_ascii_case(spec.sha256) {
+    if !digest.eq_ignore_ascii_case(comp.sha256) {
         let _ = fs::remove_file(&part_path);
         return Err(format!(
-            "SHA-256 mismatch (expected {}, got {digest})",
-            spec.sha256
+            "SHA-256 mismatch for {} (expected {}, got {digest})",
+            comp.rel_path, comp.sha256
         ));
     }
 
@@ -617,6 +717,34 @@ fn download_model_with_progress(
         format!("rename downloaded model: {e}")
     })?;
     Ok(final_path)
+}
+
+fn download_model_with_progress(
+    spec: &ModelSpec,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u64),
+    mut on_verifying: impl FnMut(),
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(dest_dir).map_err(|e| format!("create models dir: {e}"))?;
+    let comps = model_components(spec.id);
+    let mut completed_bytes: u64 = 0;
+    let mut primary_path: Option<PathBuf> = None;
+    for comp in &comps {
+        let path = download_component_with_progress(
+            comp,
+            dest_dir,
+            completed_bytes,
+            cancel,
+            &mut on_progress,
+            &mut on_verifying,
+        )?;
+        completed_bytes = completed_bytes.saturating_add(comp.expected_bytes);
+        if primary_path.is_none() {
+            primary_path = Some(path);
+        }
+    }
+    primary_path.ok_or_else(|| "empty model component list".into())
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, String> {

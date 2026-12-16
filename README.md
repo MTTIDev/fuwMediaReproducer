@@ -22,9 +22,12 @@ Holding or dragging anywhere along the video seek bar (even across **1-hour+ 4K 
 
 Pause any video and press **`E`** (or click **AI Reconstruct** in the video HUD) to locally reconstruct compressed or low-resolution scenes within a configurable **2–8 s** budget (`4.0 s` default):
 
-- **Budget Governor (`Auto`, `Quality`, `Fast`)**: uses calibrated per-model `ms/tile` EMA timings to pick between **4x-UltraSharp V2 (DAT-2, `51.8 MB`)** for crisp, artifact-free zoomed/SD structural restoration and **4xNomosWebPhoto RealPLKSR (`29.9 MB`)** for fast, sub-3.5 s full-frame restoration up to `1080p` (capping `4K` long edge so 4× output stays `≤ 8192 px`).
-- **Low-Latency Session Management**: fixed ONNX symbolic tile shapes (`256×256` for UltraSharp V2, `512×512` for RealPLKSR) enable full-graph DirectML compilation, paired with quiet 700 ms pause prewarming, progressive tile-by-tile reveals, bilinear 4:2:0 chroma preparation, and auto-release after 10 minutes idle.
-- **Instant Comparison & Export**: drag the interactive OpenGL scissor split-wipe (`X` toggles Split Wipe vs Full AI), hold **`C`** to peek at the original frame, and press **`Ctrl + S`** to asynchronously save the reconstructed full-resolution PNG next to your media file.
+- **Strategy & Budget Governor (`Auto`, `Scene AI`, `Sharp`, `Fast`)**: uses calibrated per-model `ms/tile` EMA timings and one-click compare switching (`Scene AI` ↔ `Sharp`) to pick the right engine:
+  - **Scene AI — 1-Step Generative Diffusion (`PiSA-SR` ONNX bundle, `~1.8 GB` on-demand: `encoder`, `denoiser`, `decoder`)**: reconstructs missing organic anatomy, faces, eyes, animal fur/feathers, and vegetation on severely blurred or heavily compressed video frames (`~81 ms / 512² tile`, `~1.4 s` up to `2048×1152` on DirectML) with edge-preserving low-res bilateral deblocking and wavelet color fidelity alignment.
+  - **Sharp — `4x-UltraSharp V2` (DAT-2, `51.8 MB`)**: crisp, artifact-free structural reconstruction ideal for text, UI, and zoomed details.
+  - **Fast — `4xNomosWebPhoto RealPLKSR` (`29.9 MB`)**: fast pure-convolution restoration for HD/4K frames within tight budgets (capping `4K` long edge so 4× output stays `≤ 8192 px`).
+- **Low-Latency Session Management**: mutually exclusive DirectML VRAM lifecycle (releasing previous GPU sessions before loading the next, with auto-unload after 10 minutes idle), fixed tile shapes (`512×512` PiSA-SR / RealPLKSR, `256×256` UltraSharp V2), quiet 700 ms pause prewarming, progressive tile-by-tile reveals, and bilinear 4:2:0 chroma preparation.
+- **Instant Comparison & Export**: drag the interactive OpenGL scissor split-wipe (`X` toggles Split Wipe vs Full AI), hold **`C`** to peek at the original frame, switch between **`Scene AI`** and **`Sharp`** right from the compare bar, and press **`Ctrl + S`** to asynchronously save the reconstructed full-resolution PNG next to your media file.
 
 ## Modern Studio UI
 
