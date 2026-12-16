@@ -11,5 +11,6 @@ pub mod media;
 pub mod settings;
 pub mod theme;
 pub mod thumbnails;
+pub mod video_ai;
 pub mod video_player;
 pub mod viewport;

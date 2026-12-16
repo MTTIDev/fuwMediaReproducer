@@ -6,19 +6,20 @@ A fast, **100% private**, pure-Rust native image and video folder viewer (`efram
 
 - **Zero Rust networking crates**: verify directly in [`Cargo.toml`](Cargo.toml) that there are no HTTP/network crates (`reqwest`, `hyper`, `ureq`, etc.).
 - **Offline media viewing & disabled telemetry**: decoding, thumbnail generation, EXIF parsing, ICC color conversion, video playback, and local AI inference run strictly on your PC with ONNX telemetry disabled (`with_telemetry(false)`).
-- **Optional on-demand AI models**: the default **Option 1 (Smart GPU FSR)** never touches the network. Only if you enable **Option 2 (AI Super-Resolution)** in **Settings (`Ctrl+,`)** and choose a model that is not downloaded yet will `fuwMediaReproducer` fetch that single `.onnx` file from Hugging Face via system `curl` and verify its pinned **SHA-256** digest.
+- **Optional on-demand AI models**: both image and video enhancements default to **Off** so nothing touches the network or alters original pixels unless you ask for it. Only if you enable **Mode 2** in **Settings (`Ctrl+,`)** (or via quick toggles) and pick an uninstalled model will `fuwMediaReproducer` fetch that `.onnx` file from Hugging Face via system `curl` and verify its pinned **SHA-256** digest.
 - **Clean child-process lifecycle**: local `ffmpeg` / `ffprobe` / `curl` workers launch silently on Windows with `CREATE_NO_WINDOW` (no flashing console windows) and are deterministically terminated when switching files, canceling, or closing the app.
 
 ## Reference-Grade Image & Video Quality
 
-- **Custom OpenGL 3.3 Core linear-light renderer** ([`src/gl_renderer.rs`](src/gl_renderer.rs)): bypasses default `egui_glow` gamma-space box mipmaps and dithering.
+- **Custom OpenGL 3.3 Core linear-light renderer** ([`src/gl_renderer.rs`](src/gl_renderer.rs)): bypasses default `egui_glow`'s forced gamma-space box mipmaps and dithering.
   - **Exact 1:1 physical pixels (`100%`)**: direct `texelFetch` with HiDPI physical-pixel grid snapping (`pixels_per_point` aware).
   - **Downscaling (`Fit`)**: linear-light **Lanczos-3** + anti-ringing backed by an FBO-generated linear-light **Lanczos-2** mipmap pyramid (sampling level `0` untouched for scales between 50% and 100%).
-  - **Option 1 — Smart GPU Upscaling (Default)**: two-pass linear-light **AMD FSR 1.0 (EASU edge-directed upscaling + perceptual RCAS adaptive sharpening)** across the entire zoom range up to `2000%` (with configurable RCAS sharpness in **Settings**). Works on both images and videos with zero extra downloads. Toggle **Smart/AI** vs **Pixels** anytime with `N`.
-  - **Option 2 — Local 4× AI Super-Resolution (Optional)**: configurable in **Settings (`Ctrl+,`)**, runs tiled **4× ONNX** super-resolution locally on your **DirectML GPU** (with automatic CPU fallback) over the zoomed image viewport and renders it seamlessly onto the OpenGL canvas. Includes on-demand download + SHA-256 verification for:
-    - `4x-ClearRealityV1` (~1.7 MB, fast)
-    - `RealESR-General v3` (~4.9 MB, balanced)
-    - `4x-UltraSharp V2` (~51.8 MB, maximum detail)
+  - **Optional Image Enhancement (`Off` by default, opt-in via `Ctrl+,` or top-bar toggle)**:
+    - **Mode 1 — Smart GPU (FSR EASU + RCAS)**: two-pass linear-light AMD FSR 1.0 edge-directed upscaling + perceptual adaptive sharpening across the full zoom range (`0%–100%` configurable RCAS sharpness, zero downloads).
+    - **Mode 2 — Local 4× AI Super-Resolution**: tiled **4× ONNX** on **DirectML GPU** (CPU fallback) over zoomed image regions, choosing from `4x-ClearRealityV1` (`~1.7 MB`), `RealESR-General v3` (`~4.9 MB`), or `4x-UltraSharp V2` (`~51.8 MB`).
+  - **Optional Real-Time Video Enhancement (`Off` by default, opt-in via `Ctrl+,` or video bar toggle)**:
+    - **Mode 1 — Real-Time GPU Restoration**: OpenGL 3.3 multi-angle debanding + 8×8 edge-preserving deblock/bilateral denoise + zero-halo local detail recovery + FSR EASU/RCAS at `60+ FPS` with zero downloads.
+    - **Mode 2 — Local AI Real-Time (ONNX DirectML)**: per-frame GPU restoration/super-resolution on low/medium-res videos (`≤1080p` for `1×`, `≤720p` for `2×`, `≤480p` for `4×`), choosing from `2x-SPAN Fast` (`~1.7 MB`), `2x-NomosUni Compact` (`~2.4 MB`), `1x-SuperScale SPAN` (`~1.6 MB`), or `4x-ClearRealityV1`. Automatically uses Mode 1 above cap while playing, and supports cropped 4× AI when paused and zoomed.
 - **Full-resolution images & ICC color management**: textures scale up to the GPU's `GL_MAX_TEXTURE_SIZE` (up to `16384×16384`), automatically converting embedded ICC profiles (Display P3, Adobe RGB, etc.) to sRGB via `moxcms` while preserving alpha and EXIF orientation.
 - **Native up to 4K GPU video pipeline**: decodes `yuv420p` / `yuv444p` (or `rgba` for alpha video) up to `4096 px`, performs **4×4 Catmull-Rom chroma upsampling** and exact **BT.601 / BT.709 / BT.2020** (Limited TV / Full PC range) conversion directly on the GPU, plus **HDR10 / HLG Hable tone-mapping** via `zscale`.
 

@@ -41,7 +41,7 @@ pub struct ModelSpec {
     pub scale: u32,
 }
 
-const MODEL_SPECS: [ModelSpec; 3] = [
+const MODEL_SPECS: [ModelSpec; 6] = [
     ModelSpec {
         id: AiModelId::ClearReality4x,
         filename: "4x-ClearRealityV1-fp32-opset17.onnx",
@@ -65,6 +65,30 @@ const MODEL_SPECS: [ModelSpec; 3] = [
         expected_bytes: 51_800_517,
         sha256: "6c0201e3403745f39a9aa5273c50ed084cf6c4af5a71a4654c30252cf19bf0a5",
         scale: 4,
+    },
+    ModelSpec {
+        id: AiModelId::Span2xFast,
+        filename: "2x-spanx2-ch48.onnx",
+        url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/2x-spanx2-ch48.onnx",
+        expected_bytes: 1_659_067,
+        sha256: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
+        scale: 2,
+    },
+    ModelSpec {
+        id: AiModelId::NomosCompact2x,
+        filename: "2xNomosUni_compact_otf_medium.onnx",
+        url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/2xNomosUni_compact_otf_medium.onnx",
+        expected_bytes: 2_411_189,
+        sha256: "75c3f46fb2efd5866d35a39ccd15ffed3277c5afe6da16e6351276a8a087b5e7",
+        scale: 2,
+    },
+    ModelSpec {
+        id: AiModelId::SuperScaleSpan1x,
+        filename: "1x-SuperScale_SPAN.onnx",
+        url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/1x-SuperScale_SPAN.onnx",
+        expected_bytes: 1_643_127,
+        sha256: "8aa72ec6913e7255f96cecc37eec05d078be82a63ced271c0fa532108f1d4a2d",
+        scale: 1,
     },
 ];
 
@@ -637,7 +661,7 @@ fn try_load_directml_session(env: &Environment, model_path: &Path) -> ort::Resul
     builder.commit_from_file(model_path)
 }
 
-fn load_session(model_path: &Path) -> Result<(Session, &'static str), String> {
+pub(crate) fn load_session(model_path: &Path) -> Result<(Session, &'static str), String> {
     let env = ort_env()?;
 
     #[cfg(windows)]
@@ -653,7 +677,7 @@ fn load_session(model_path: &Path) -> Result<(Session, &'static str), String> {
 }
 
 #[inline]
-fn reflect_index(idx: i32, len: i32) -> u32 {
+pub(crate) fn reflect_index(idx: i32, len: i32) -> u32 {
     if len <= 1 {
         return 0;
     }

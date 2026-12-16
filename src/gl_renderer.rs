@@ -265,6 +265,96 @@ void main() {{
     )
 }
 
+fn video_restore_frag_src() -> &'static str {
+    r#"#version 330 core
+uniform sampler2D u_src;
+uniform ivec2 u_size;
+uniform float u_strength;
+out vec4 frag_color;
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec4 fetch_src(ivec2 p, ivec2 max_c) {
+    return texelFetch(u_src, clamp(p, ivec2(0), max_c), 0);
+}
+
+void main() {
+    ivec2 max_c = max(u_size - 1, ivec2(0));
+    ivec2 p = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), max_c);
+    vec4 center = texelFetch(u_src, p, 0);
+    float strength = clamp(u_strength, 0.0, 1.0);
+    if (strength <= 0.001) {
+        frag_color = center;
+        return;
+    }
+
+    // 1. Multi-angle debanding over smooth regions (removes 8-bit MP4 contour bands).
+    float seed = ign(gl_FragCoord.xy);
+    float base_angle = seed * 6.2831853;
+    float radius = mix(6.0, 12.0, fract(seed * 1.6180339));
+    vec3 db_sum = vec3(0.0);
+    float db_max_diff = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        float a = base_angle + float(k) * 0.78539816;
+        ivec2 off = ivec2(round(vec2(cos(a), sin(a)) * radius));
+        vec3 s1 = fetch_src(p + off, max_c).rgb;
+        vec3 s2 = fetch_src(p - off, max_c).rgb;
+        db_sum += s1 + s2;
+        vec3 d = max(abs(s1 - center.rgb), abs(s2 - center.rgb));
+        db_max_diff = max(db_max_diff, max(d.r, max(d.g, d.b)));
+    }
+    float band_thresh = mix(0.012, 0.036, strength);
+    float band_blend = (1.0 - smoothstep(0.0, band_thresh, db_max_diff)) * mix(0.45, 0.85, strength);
+    vec3 base_rgb = mix(center.rgb, db_sum * 0.125, band_blend);
+
+    // 2. Edge-preserving deblock & dual-scale bilateral detail recovery (zero halo).
+    bool on_block = (p.x & 7) == 0 || (p.x & 7) == 7 || (p.y & 7) == 0 || (p.y & 7) == 7;
+    float sigma_r = mix(0.025, 0.11, strength) * (on_block ? 1.65 : 1.0);
+    float inv_2sr2 = 0.5 / max(sigma_r * sigma_r, 1e-6);
+    float inv_2st2 = 0.5 / 0.75;
+    float inv_2sw2 = 0.5 / mix(2.2, 4.5, strength);
+
+    vec3 tight_sum = vec3(0.0);
+    float tight_w = 0.0;
+    vec3 wide_sum = vec3(0.0);
+    float wide_w = 0.0;
+    vec3 c_min = base_rgb;
+    vec3 c_max = base_rgb;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 > 5) continue;
+            vec3 nb = (dx == 0 && dy == 0) ? base_rgb : fetch_src(p + ivec2(dx, dy), max_c).rgb;
+            if (abs(dx) <= 1 && abs(dy) <= 1) {
+                c_min = min(c_min, nb);
+                c_max = max(c_max, nb);
+            }
+            vec3 dc = nb - base_rgb;
+            float rw = exp(-dot(dc, dc) * inv_2sr2);
+            float wt = rw * exp(-float(d2) * inv_2st2);
+            float ww = rw * exp(-float(d2) * inv_2sw2);
+            tight_sum += nb * wt;
+            tight_w += wt;
+            wide_sum += nb * ww;
+            wide_w += ww;
+        }
+    }
+
+    vec3 tight_rgb = tight_sum / max(tight_w, 1e-5);
+    vec3 wide_rgb = wide_sum / max(wide_w, 1e-5);
+    vec3 out_rgb = clamp(
+        tight_rgb + (tight_rgb - wide_rgb) * mix(0.15, 0.55, strength),
+        c_min,
+        c_max
+    );
+    frag_color = vec4(out_rgb, center.a);
+}
+"#
+}
+
 fn present_frag_src() -> String {
     format!(
         r#"#version 330 core
@@ -703,17 +793,22 @@ struct ImageSlot {
 
 struct VideoSlot {
     tex_rgba: glow::Texture,
+    tex_enhanced: glow::Texture,
     tex_y: glow::Texture,
     tex_u: glow::Texture,
     tex_v: glow::Texture,
     seq: u64,
+    enhanced_seq: u64,
+    enhanced_strength_q: i32,
     w: u32,
     h: u32,
     chroma_w: u32,
     chroma_h: u32,
     max_lod: i32,
     mips_built: bool,
+    enhanced_mips_built: bool,
     allocated_rgba: bool,
+    allocated_enhanced: bool,
     allocated_yuv: bool,
 }
 
@@ -762,6 +857,11 @@ pub struct MediaGlRenderer {
     u_rcas_phys_scale: Option<glow::UniformLocation>,
     u_rcas_sharpness: Option<glow::UniformLocation>,
 
+    video_restore_prog: ShaderProgram,
+    u_vr_src: Option<glow::UniformLocation>,
+    u_vr_size: Option<glow::UniformLocation>,
+    u_vr_strength: Option<glow::UniformLocation>,
+
     upscale_tex: Option<(glow::Texture, i32, i32)>,
     image_slot: Option<ImageSlot>,
     ai_slot: Option<ImageSlot>,
@@ -781,6 +881,8 @@ impl MediaGlRenderer {
             let yuv_prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &yuv_frag_src())?;
             let easu_prog = ShaderProgram::new(gl, QUAD_VERT, &easu_frag_src())?;
             let rcas_prog = ShaderProgram::new(gl, QUAD_VERT, &rcas_frag_src())?;
+            let video_restore_prog =
+                ShaderProgram::new(gl, FULLSCREEN_VERT, video_restore_frag_src())?;
 
             let u_quad = gl.get_uniform_location(present_prog.program, "u_quad");
             let u_tex = gl.get_uniform_location(present_prog.program, "u_tex");
@@ -816,6 +918,10 @@ impl MediaGlRenderer {
             let u_rcas_clip_origin = gl.get_uniform_location(rcas_prog.program, "u_clip_origin");
             let u_rcas_phys_scale = gl.get_uniform_location(rcas_prog.program, "u_phys_scale");
             let u_rcas_sharpness = gl.get_uniform_location(rcas_prog.program, "u_sharpness");
+
+            let u_vr_src = gl.get_uniform_location(video_restore_prog.program, "u_src");
+            let u_vr_size = gl.get_uniform_location(video_restore_prog.program, "u_size");
+            let u_vr_strength = gl.get_uniform_location(video_restore_prog.program, "u_strength");
 
             Ok(Self {
                 max_texture_side: max_side,
@@ -856,6 +962,10 @@ impl MediaGlRenderer {
                 u_rcas_clip_origin,
                 u_rcas_phys_scale,
                 u_rcas_sharpness,
+                video_restore_prog,
+                u_vr_src,
+                u_vr_size,
+                u_vr_strength,
                 upscale_tex: None,
                 image_slot: None,
                 ai_slot: None,
@@ -912,6 +1022,7 @@ impl MediaGlRenderer {
         quad: [Pos2; 4],
         phys_scale: f32,
         filter: FilterMode,
+        enable_fsr: bool,
         sharpness: f32,
         bg_linear: [f32; 3],
         frame_id: u64,
@@ -934,14 +1045,15 @@ impl MediaGlRenderer {
             self.image_slot = slot_opt;
             if let Some((tex, sw, sh, max_lod)) = uploaded {
                 self.present_texture(
-                    gl, info, quad, tex, sw, sh, max_lod, phys_scale, filter, sharpness, bg_linear,
+                    gl, info, quad, tex, sw, sh, max_lod, phys_scale, filter, enable_fsr,
+                    sharpness, bg_linear,
                 );
             }
         }
     }
 
-    /// Draws an AI-super-resolved crop overlay using its dedicated texture slot so
-    /// the underlying base image stays uploaded without churn.
+    /// Draws an AI-super-resolved overlay (image crop or real-time video frame) using
+    /// its dedicated texture slot so the underlying base slot stays uploaded without churn.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_ai_overlay(
         &mut self,
@@ -980,6 +1092,7 @@ impl MediaGlRenderer {
                     max_lod,
                     ai_phys_scale,
                     FilterMode::SharpLanczos,
+                    true,
                     sharpness * 0.4,
                     bg_linear,
                 );
@@ -996,7 +1109,8 @@ impl MediaGlRenderer {
         quad: [Pos2; 4],
         phys_scale: f32,
         filter: FilterMode,
-        sharpness: f32,
+        enable_fsr: bool,
+        video_restore_strength: f32,
         bg_linear: [f32; 3],
         frame: &VideoFrame,
     ) {
@@ -1011,7 +1125,8 @@ impl MediaGlRenderer {
             gl.bind_vertex_array(Some(self.vao));
 
             if self.video_slot.is_none() {
-                let (Ok(tex_rgba), Ok(tex_y), Ok(tex_u), Ok(tex_v)) = (
+                let (Ok(tex_rgba), Ok(tex_enhanced), Ok(tex_y), Ok(tex_u), Ok(tex_v)) = (
+                    gl.create_texture(),
                     gl.create_texture(),
                     gl.create_texture(),
                     gl.create_texture(),
@@ -1019,22 +1134,27 @@ impl MediaGlRenderer {
                 ) else {
                     return;
                 };
-                for t in [tex_rgba, tex_y, tex_u, tex_v] {
+                for t in [tex_rgba, tex_enhanced, tex_y, tex_u, tex_v] {
                     configure_tex_nearest(gl, t);
                 }
                 self.video_slot = Some(VideoSlot {
                     tex_rgba,
+                    tex_enhanced,
                     tex_y,
                     tex_u,
                     tex_v,
                     seq: 0,
+                    enhanced_seq: 0,
+                    enhanced_strength_q: -1,
                     w: 0,
                     h: 0,
                     chroma_w: 0,
                     chroma_h: 0,
                     max_lod: 0,
                     mips_built: false,
+                    enhanced_mips_built: false,
                     allocated_rgba: false,
+                    allocated_enhanced: false,
                     allocated_yuv: false,
                 });
             }
@@ -1050,6 +1170,7 @@ impl MediaGlRenderer {
             if seq_changed {
                 slot.seq = frame.seq;
                 slot.mips_built = false;
+                slot.enhanced_mips_built = false;
 
                 match frame.format {
                     FrameFormat::Rgba => {
@@ -1088,6 +1209,7 @@ impl MediaGlRenderer {
                                 slot.h = h;
                                 slot.max_lod = max_lod;
                                 slot.allocated_rgba = true;
+                                slot.allocated_enhanced = false;
                             }
 
                             self.run_yuv_to_rgba(
@@ -1102,30 +1224,89 @@ impl MediaGlRenderer {
                 }
             }
 
-            // Only generate linear-light mips for video frames when actually downscaled below 50%.
-            if slot.allocated_rgba && !slot.mips_built && slot.max_lod > 0 && phys_scale < 0.5 {
-                self.build_linear_mips(gl, slot.tex_rgba, slot.w, slot.h, slot.max_lod);
-                slot.mips_built = true;
-            }
-
             if slot.allocated_rgba {
-                self.present_texture(
-                    gl,
-                    info,
-                    quad,
-                    slot.tex_rgba,
-                    slot.w,
-                    slot.h,
-                    if slot.mips_built { slot.max_lod } else { 0 },
-                    phys_scale,
-                    filter,
-                    sharpness,
-                    bg_linear,
-                );
+                let restore_active =
+                    video_restore_strength > 0.001 && filter == FilterMode::SharpLanczos;
+                if restore_active {
+                    let strength_q = (video_restore_strength.clamp(0.0, 1.0) * 1000.0).round() as i32;
+                    if !slot.allocated_enhanced || slot.max_lod != max_lod {
+                        alloc_rgba_with_levels(gl, slot.tex_enhanced, slot.w, slot.h, slot.max_lod);
+                        slot.allocated_enhanced = true;
+                        slot.enhanced_seq = 0;
+                        slot.enhanced_mips_built = false;
+                    }
+                    if slot.enhanced_seq != slot.seq || slot.enhanced_strength_q != strength_q {
+                        self.run_video_restore(gl, &slot, video_restore_strength);
+                        slot.enhanced_seq = slot.seq;
+                        slot.enhanced_strength_q = strength_q;
+                        slot.enhanced_mips_built = false;
+                    }
+                    if !slot.enhanced_mips_built && slot.max_lod > 0 && phys_scale < 0.5 {
+                        self.build_linear_mips(gl, slot.tex_enhanced, slot.w, slot.h, slot.max_lod);
+                        slot.enhanced_mips_built = true;
+                    }
+                    self.present_texture(
+                        gl,
+                        info,
+                        quad,
+                        slot.tex_enhanced,
+                        slot.w,
+                        slot.h,
+                        if slot.enhanced_mips_built { slot.max_lod } else { 0 },
+                        phys_scale,
+                        filter,
+                        enable_fsr,
+                        video_restore_strength,
+                        bg_linear,
+                    );
+                } else {
+                    if !slot.mips_built && slot.max_lod > 0 && phys_scale < 0.5 {
+                        self.build_linear_mips(gl, slot.tex_rgba, slot.w, slot.h, slot.max_lod);
+                        slot.mips_built = true;
+                    }
+                    self.present_texture(
+                        gl,
+                        info,
+                        quad,
+                        slot.tex_rgba,
+                        slot.w,
+                        slot.h,
+                        if slot.mips_built { slot.max_lod } else { 0 },
+                        phys_scale,
+                        filter,
+                        enable_fsr,
+                        0.0,
+                        bg_linear,
+                    );
+                }
             }
 
             self.video_slot = Some(slot);
         }
+    }
+
+    unsafe fn run_video_restore(&self, gl: &glow::Context, slot: &VideoSlot, strength: f32) {
+        gl.disable(glow::SCISSOR_TEST);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(slot.tex_enhanced),
+            0,
+        );
+        gl.viewport(0, 0, slot.w as i32, slot.h as i32);
+
+        gl.use_program(Some(self.video_restore_prog.program));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(slot.tex_rgba));
+        gl.uniform_1_i32(self.u_vr_src.as_ref(), 0);
+        gl.uniform_2_i32(self.u_vr_size.as_ref(), slot.w as i32, slot.h as i32);
+        gl.uniform_1_f32(self.u_vr_strength.as_ref(), strength);
+        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     }
 
     unsafe fn run_yuv_to_rgba(
@@ -1312,6 +1493,7 @@ impl MediaGlRenderer {
         max_lod: i32,
         phys_scale: f32,
         filter: FilterMode,
+        enable_fsr: bool,
         sharpness: f32,
         bg_linear: [f32; 3],
     ) {
@@ -1332,7 +1514,7 @@ impl MediaGlRenderer {
             vp_ndc[i * 2 + 1] = 1.0 - ((qy_px - vp.top_px as f32) / vp.height_px as f32) * 2.0;
         }
 
-        if filter == FilterMode::SharpLanczos && phys_scale > 1.002 {
+        if enable_fsr && filter == FilterMode::SharpLanczos && phys_scale > 1.002 {
             if let Some(up_tex) = self.ensure_upscale_tex(gl, clip.width_px, clip.height_px) {
                 let mut fbo_ndc = [0.0f32; 8];
                 for i in 0..4 {
@@ -1467,6 +1649,7 @@ impl MediaGlRenderer {
             }
             if let Some(s) = self.video_slot.take() {
                 gl.delete_texture(s.tex_rgba);
+                gl.delete_texture(s.tex_enhanced);
                 gl.delete_texture(s.tex_y);
                 gl.delete_texture(s.tex_u);
                 gl.delete_texture(s.tex_v);
@@ -1478,6 +1661,7 @@ impl MediaGlRenderer {
             gl.delete_program(self.yuv_prog.program);
             gl.delete_program(self.easu_prog.program);
             gl.delete_program(self.rcas_prog.program);
+            gl.delete_program(self.video_restore_prog.program);
         }
     }
 }
