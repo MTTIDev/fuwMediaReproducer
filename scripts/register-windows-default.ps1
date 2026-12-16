@@ -24,6 +24,10 @@ $installDir = Join-Path $env:LOCALAPPDATA "fuwMediaReproducer"
 $installExe = Join-Path $installDir "fuwMediaReproducer.exe"
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 Copy-Item -LiteralPath $SourceExe -Destination $installExe -Force
+$sourceDir = Split-Path -Parent $SourceExe
+foreach ($dll in (Get-ChildItem -LiteralPath $sourceDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)) {
+    Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $installDir $dll.Name) -Force
+}
 
 $imageExts = @(
     ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".apng", ".gif", ".webp", ".bmp", ".ico",

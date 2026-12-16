@@ -9,11 +9,14 @@ use chrono::{DateTime, Local};
 use crossbeam_channel::Receiver;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key,
-    Order, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureOptions,
-    Vec2,
+    Order, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextureOptions, Vec2,
 };
 use image::RgbaImage;
 
+use crate::ai_upscaler::{
+    self, compute_crop_rect, rect_covers, AiUpscaler, DownloadStatus,
+};
 use crate::exif_info::{self, ExifField};
 use crate::ffmpeg;
 use crate::gl_renderer::{FilterMode, MediaGlRenderer};
@@ -23,6 +26,7 @@ use crate::media::{
     filter_indices, format_size, format_time, sort_items, spawn_scan, Filter, MediaItem,
     MediaKind, ScanResult, SortKey, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
+use crate::settings::{AiModelId, AppSettings, UpscaleMode};
 use crate::theme;
 use crate::thumbnails::ThumbnailManager;
 use crate::video_player::{FrameFormat, VideoFrame, VideoPlayer, SPEEDS};
@@ -57,7 +61,14 @@ pub struct FuwApp {
     show_filmstrip: bool,
     show_info: bool,
     show_help: bool,
+    show_settings: bool,
     fullscreen: bool,
+
+    settings: AppSettings,
+    ai_upscaler: AiUpscaler,
+    last_ai_view_sig: Option<(u64, AiModelId, [u32; 4])>,
+    ai_debounce_since: Option<Instant>,
+    last_ai_geom_sig: Option<(u64, u32, i32, i32, u8)>,
 
     gallery_thumb_size: f32,
 
@@ -131,6 +142,8 @@ impl FuwApp {
         let image_loader = ImageLoader::new(ctx, 4, max_image_side);
         let thumbnails = ThumbnailManager::new(ctx, ffmpeg::available());
         let lang = i18n::load_saved();
+        let settings = AppSettings::load();
+        let ai_upscaler = AiUpscaler::new(ctx);
 
         let mut app = Self {
             lang,
@@ -150,7 +163,14 @@ impl FuwApp {
             show_filmstrip: true,
             show_info: false,
             show_help: false,
+            show_settings: false,
             fullscreen: false,
+
+            settings,
+            ai_upscaler,
+            last_ai_view_sig: None,
+            ai_debounce_since: None,
+            last_ai_geom_sig: None,
 
             gallery_thumb_size: 176.0,
 
@@ -348,6 +368,10 @@ impl FuwApp {
         }
 
         self.viewport.reset_all();
+        self.ai_upscaler.clear_cache();
+        self.last_ai_view_sig = None;
+        self.last_ai_geom_sig = None;
+        self.ai_debounce_since = None;
         self.anim_started = Instant::now();
         self.exif_cache = None;
         self.stop_video();
@@ -597,6 +621,10 @@ impl FuwApp {
                 self.pending_delete = None;
                 return;
             }
+            if self.show_settings {
+                self.show_settings = false;
+                return;
+            }
             if self.show_help {
                 self.show_help = false;
                 return;
@@ -609,6 +637,11 @@ impl FuwApp {
                 self.view_mode = ViewMode::Viewer;
                 return;
             }
+        }
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Comma)) {
+            self.show_settings = !self.show_settings;
+            return;
         }
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::G)) {
@@ -667,7 +700,7 @@ impl FuwApp {
                 i.key_pressed(Key::L),
                 i.key_pressed(Key::Delete),
                 i.key_pressed(Key::Questionmark) || i.key_pressed(Key::H),
-                i.key_pressed(Key::Comma),
+                !i.modifiers.ctrl && i.key_pressed(Key::Comma),
                 i.key_pressed(Key::Period),
                 i.key_pressed(Key::N),
             )
@@ -953,12 +986,25 @@ impl FuwApp {
                         if ui.button("1:1").on_hover_text(t.actual_size_tip).clicked() {
                             self.set_actual_size(ppp);
                         }
+                        let (filter_label, filter_tip) = match (self.filter_mode, self.settings.upscale_mode) {
+                            (FilterMode::PixelNearest, _) => (
+                                self.filter_mode.label(lang),
+                                format!("{} (N)", self.filter_mode.description(lang)),
+                            ),
+                            (FilterMode::SharpLanczos, UpscaleMode::AiSuperRes) => {
+                                (t.ai_badge_ready, t.ai_filter_tip.to_string())
+                            }
+                            (FilterMode::SharpLanczos, UpscaleMode::GpuSmart) => (
+                                self.filter_mode.label(lang),
+                                format!("{} (N)", self.filter_mode.description(lang)),
+                            ),
+                        };
                         if ui
                             .selectable_label(
                                 self.filter_mode == FilterMode::SharpLanczos,
-                                self.filter_mode.label(lang),
+                                filter_label,
                             )
-                            .on_hover_text(format!("{} (N)", self.filter_mode.description(lang)))
+                            .on_hover_text(filter_tip)
                             .clicked()
                         {
                             self.filter_mode = match self.filter_mode {
@@ -1020,6 +1066,13 @@ impl FuwApp {
                         .clicked()
                     {
                         self.toggle_fullscreen(ctx);
+                    }
+                    if ui
+                        .selectable_label(self.show_settings, t.settings_btn)
+                        .on_hover_text(t.settings_tip)
+                        .clicked()
+                    {
+                        self.show_settings = !self.show_settings;
                     }
                     if ui.button("?").on_hover_text(t.help_tip).clicked() {
                         self.show_help = !self.show_help;
@@ -1231,11 +1284,29 @@ impl FuwApp {
                                             t.icc_direct_srgb
                                         },
                                     );
-                                    info_row(
-                                        ui,
-                                        t.info_gpu_scaling,
-                                        self.filter_mode.description(lang),
-                                    );
+                                    let scaling_desc = if self.filter_mode == FilterMode::SharpLanczos {
+                                        match self.settings.upscale_mode {
+                                            UpscaleMode::GpuSmart => format!(
+                                                "{} ({}%)",
+                                                self.filter_mode.description(lang),
+                                                (self.settings.gpu_sharpness * 100.0).round() as u32
+                                            ),
+                                            UpscaleMode::AiSuperRes => {
+                                                let backend = self
+                                                    .ai_upscaler
+                                                    .active_backend()
+                                                    .unwrap_or(t.backend_not_loaded);
+                                                format!(
+                                                    "{} · {} ({backend})",
+                                                    t.ai_badge_ready,
+                                                    t.ai_model_name(self.settings.ai_model),
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        self.filter_mode.description(lang).to_string()
+                                    };
+                                    info_row(ui, t.info_gpu_scaling, &scaling_desc);
                                     if img.is_animated() {
                                         info_row(
                                             ui,
@@ -1393,6 +1464,7 @@ impl FuwApp {
                 frame_id: u64,
                 image: Arc<RgbaImage>,
                 size: Vec2,
+                animated: bool,
             },
             Video {
                 frame: VideoFrame,
@@ -1415,6 +1487,7 @@ impl FuwApp {
                         frame_id: loaded.frame_ids[f_idx],
                         image: loaded.frames[f_idx].clone(),
                         size: content,
+                        animated: loaded.is_animated(),
                     });
                 } else if let Some(err) = self.image_loader.error(&item.path) {
                     status_msg = Some((format!("{}\n{err}", t.image_open_err_prefix), true));
@@ -1535,9 +1608,132 @@ impl FuwApp {
                 self.viewport
                     .physical_scale(content, canvas_rect.size(), allow_upscale, ppp);
 
+            let mut ai_badge: Option<&'static str> = None;
+            let mut ai_overlay: Option<(u64, Arc<RgbaImage>, [Pos2; 4], f32)> = None;
+
+            if let ActiveMedia::Image {
+                frame_id,
+                ref image,
+                animated: false,
+                ..
+            } = media
+            {
+                if self.settings.upscale_mode == UpscaleMode::AiSuperRes
+                    && self.filter_mode == FilterMode::SharpLanczos
+                    && phys_scale >= self.settings.ai_zoom_threshold
+                {
+                    match self.ai_upscaler.download_status() {
+                        DownloadStatus::Downloading { .. } | DownloadStatus::Verifying(_) => {
+                            ai_badge = Some(t.ai_badge_downloading);
+                        }
+                        DownloadStatus::Error { .. } => {
+                            ai_badge = Some(t.ai_badge_error);
+                        }
+                        DownloadStatus::Idle => {
+                            let model = self.settings.ai_model;
+                            if let Some(mpath) = ai_upscaler::model_path(model)
+                                .filter(|p| ai_upscaler::is_model_installed_at(p))
+                            {
+                                let geom_sig = (
+                                    frame_id,
+                                    (phys_scale * 1000.0).round() as u32,
+                                    self.viewport.pan.x.round() as i32,
+                                    self.viewport.pan.y.round() as i32,
+                                    self.viewport.rotation,
+                                );
+                                if self.last_ai_geom_sig != Some(geom_sig) {
+                                    self.last_ai_geom_sig = Some(geom_sig);
+                                    self.ai_debounce_since = Some(Instant::now());
+                                }
+
+                                if let Some(vis) = self.viewport.visible_content_rect(
+                                    content,
+                                    canvas_rect,
+                                    allow_upscale,
+                                    ppp,
+                                ) {
+                                    let covered = self.ai_upscaler.current_crop().is_some_and(|c| {
+                                        c.frame_id == frame_id
+                                            && c.model == model
+                                            && rect_covers(c.rect, vis)
+                                    });
+                                    if !covered {
+                                        let elapsed = self
+                                            .ai_debounce_since
+                                            .map(|s| s.elapsed())
+                                            .unwrap_or(Duration::from_millis(180));
+                                        let debounce = Duration::from_millis(180);
+                                        if elapsed >= debounce {
+                                            if let Some(crop_rect) = compute_crop_rect(
+                                                image.width(),
+                                                image.height(),
+                                                vis,
+                                            ) {
+                                                let sig = (frame_id, model, crop_rect);
+                                                if self.last_ai_view_sig != Some(sig) {
+                                                    self.last_ai_view_sig = Some(sig);
+                                                    self.ai_upscaler.request_crop(
+                                                        frame_id,
+                                                        image.clone(),
+                                                        crop_rect,
+                                                        model,
+                                                        mpath,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            ctx.request_repaint_after(
+                                                (debounce - elapsed).max(Duration::from_millis(16)),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                if let Some(crop) = self
+                                    .ai_upscaler
+                                    .current_crop()
+                                    .filter(|c| c.frame_id == frame_id && c.model == model)
+                                {
+                                    let [rx, ry, rw, rh] = crop.rect;
+                                    let scale_factor =
+                                        (crop.image.width() as f32 / rw.max(1) as f32).max(1.0);
+                                    let sub_min = vec2(rx as f32, ry as f32);
+                                    let sub_max = vec2((rx + rw) as f32, (ry + rh) as f32);
+                                    let ai_quad = self.viewport.sub_quad(
+                                        content,
+                                        sub_min,
+                                        sub_max,
+                                        canvas_rect,
+                                        allow_upscale,
+                                        ppp,
+                                    );
+                                    ai_overlay = Some((
+                                        crop.seq,
+                                        crop.image.clone(),
+                                        ai_quad,
+                                        phys_scale / scale_factor,
+                                    ));
+                                }
+
+                                ai_badge = if self.ai_upscaler.is_busy() {
+                                    Some(t.ai_badge_busy)
+                                } else if self.ai_upscaler.last_error().is_some() {
+                                    Some(t.ai_badge_error)
+                                } else if ai_overlay.is_some() {
+                                    Some(t.ai_badge_ready)
+                                } else {
+                                    None
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(renderer) = &self.gl_renderer {
                 let renderer = renderer.clone();
                 let filter = self.filter_mode;
+                let sharpness = self.settings.gpu_sharpness;
                 let bg_linear = bg_canvas_linear();
                 let painter = ui.painter_at(canvas_rect);
                 let cb = egui::PaintCallback {
@@ -1554,10 +1750,23 @@ impl FuwApp {
                                     quad,
                                     phys_scale,
                                     filter,
+                                    sharpness,
                                     bg_linear,
                                     *frame_id,
                                     image,
                                 );
+                                if let Some((ai_seq, ai_img, ai_quad, ai_phys)) = &ai_overlay {
+                                    r.draw_ai_overlay(
+                                        gl_painter.gl(),
+                                        &info,
+                                        *ai_quad,
+                                        *ai_phys,
+                                        sharpness,
+                                        bg_linear,
+                                        *ai_seq,
+                                        ai_img,
+                                    );
+                                }
                             }
                             ActiveMedia::Video { frame, .. } => {
                                 r.draw_video_frame(
@@ -1566,6 +1775,7 @@ impl FuwApp {
                                     quad,
                                     phys_scale,
                                     filter,
+                                    sharpness,
                                     bg_linear,
                                     frame,
                                 );
@@ -1594,6 +1804,17 @@ impl FuwApp {
                         theme::paint_rotated_texture(&painter, tex_id, quad, Color32::WHITE);
                     }
                 }
+            }
+
+            if let Some(badge) = ai_badge {
+                egui::Area::new(Id::unique("ai_status_badge"))
+                    .order(Order::Middle)
+                    .fixed_pos(pos2(canvas_rect.left() + 12.0, canvas_rect.top() + 10.0))
+                    .show(ctx, |ui| {
+                        theme::overlay_pill_frame().show(ui, |ui| {
+                            ui.label(RichText::new(badge).small().color(theme::ACCENT).strong());
+                        });
+                    });
             }
         } else if let Some((msg, is_err)) = status_msg {
             let color = if is_err { theme::DANGER } else { theme::TEXT_MUTED };
@@ -2053,6 +2274,10 @@ impl FuwApp {
             self.show_help = open;
         }
 
+        if self.show_settings {
+            self.render_settings_modal(ctx);
+        }
+
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
             let screen = ctx.viewport_rect();
             egui::Area::new(Id::unique("drop_overlay"))
@@ -2094,6 +2319,232 @@ impl FuwApp {
             }
         }
     }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context) {
+        let t = self.lang.t();
+        let mut open = self.show_settings;
+        let mut close_clicked = false;
+        let mut settings_changed = false;
+        let mut trigger_auto_dl = false;
+
+        egui::Window::new(t.settings_modal_title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(470.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.heading(t.settings_upscale_heading);
+                ui.add_space(4.0);
+
+                if ui
+                    .radio_value(
+                        &mut self.settings.upscale_mode,
+                        UpscaleMode::GpuSmart,
+                        t.option_gpu_label,
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                    self.ai_upscaler.clear_cache();
+                    self.last_ai_view_sig = None;
+                }
+                ui.indent("opt1_body", |ui| {
+                    ui.label(RichText::new(t.option_gpu_desc).small().color(theme::TEXT_MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label(t.sharpness_label);
+                        let mut pct = (self.settings.gpu_sharpness * 100.0).round() as u32;
+                        if ui
+                            .add(egui::Slider::new(&mut pct, 0..=100).suffix("%"))
+                            .changed()
+                        {
+                            self.settings.gpu_sharpness = pct as f32 / 100.0;
+                            settings_changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                if ui
+                    .radio_value(
+                        &mut self.settings.upscale_mode,
+                        UpscaleMode::AiSuperRes,
+                        t.option_ai_label,
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                    self.ai_upscaler.clear_cache();
+                    self.last_ai_view_sig = None;
+                    if self.settings.upscale_mode == UpscaleMode::AiSuperRes {
+                        trigger_auto_dl = true;
+                    }
+                }
+                ui.indent("opt2_body", |ui| {
+                    ui.label(RichText::new(t.option_ai_desc).small().color(theme::TEXT_MUTED));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(t.ai_model_label);
+                        egui::ComboBox::from_id_salt("settings_ai_model")
+                            .width(280.0)
+                            .selected_text(t.ai_model_name(self.settings.ai_model))
+                            .show_ui(ui, |ui| {
+                                for m in AiModelId::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.settings.ai_model,
+                                            m,
+                                            t.ai_model_name(m),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                        self.ai_upscaler.clear_cache();
+                                        self.last_ai_view_sig = None;
+                                        if self.settings.upscale_mode == UpscaleMode::AiSuperRes {
+                                            trigger_auto_dl = true;
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                    let sel_model = self.settings.ai_model;
+                    let installed = self.ai_upscaler.is_model_installed(sel_model);
+                    let dl_status = self.ai_upscaler.download_status();
+                    if trigger_auto_dl
+                        && !installed
+                        && matches!(dl_status, DownloadStatus::Idle | DownloadStatus::Error { .. })
+                    {
+                        self.ai_upscaler.start_download(sel_model, ctx);
+                    }
+
+                    match self.ai_upscaler.download_status() {
+                        DownloadStatus::Downloading {
+                            model,
+                            downloaded,
+                            total,
+                        } => {
+                            let frac = if total > 0 {
+                                (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                            let mb_total = total as f64 / (1024.0 * 1024.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(280.0)
+                                        .text(format!(
+                                            "{} — {mb_done:.1} / {mb_total:.1} MB",
+                                            t.ai_model_name(model)
+                                        )),
+                                );
+                                if ui.button(t.cancel_btn).clicked() {
+                                    self.ai_upscaler.cancel_download();
+                                }
+                            });
+                        }
+                        DownloadStatus::Verifying(_) => {
+                            ui.label(RichText::new(t.model_verifying).color(theme::ACCENT));
+                        }
+                        DownloadStatus::Error { model, message } => {
+                            ui.label(RichText::new(message).small().color(theme::DANGER));
+                            if ui.button(t.retry_download_btn).clicked() {
+                                self.ai_upscaler.start_download(model, ctx);
+                            }
+                        }
+                        DownloadStatus::Idle => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}:", t.model_status_label))
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                if installed {
+                                    ui.label(RichText::new(t.model_installed).color(theme::ACCENT));
+                                    if ui.button(t.delete_model_btn).clicked() {
+                                        let _ = self.ai_upscaler.delete_model(sel_model);
+                                        self.last_ai_view_sig = None;
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(t.model_not_installed)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    if ui.button(t.download_btn).clicked() {
+                                        self.ai_upscaler.start_download(sel_model, ctx);
+                                    }
+                                }
+                                if let Some(dir) = ai_upscaler::models_dir() {
+                                    if ui.button(t.open_models_folder_btn).clicked() {
+                                        let _ = std::fs::create_dir_all(&dir);
+                                        let _ = Command::new("explorer").arg(&dir).spawn();
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(t.ai_threshold_label);
+                        let mut th_pct = (self.settings.ai_zoom_threshold * 100.0).round() as u32;
+                        if ui
+                            .add(egui::Slider::new(&mut th_pct, 125..=400).suffix("%"))
+                            .changed()
+                        {
+                            self.settings.ai_zoom_threshold = th_pct as f32 / 100.0;
+                            settings_changed = true;
+                        }
+                    });
+
+                    let backend_text = self
+                        .ai_upscaler
+                        .active_backend()
+                        .unwrap_or(t.backend_not_loaded);
+                    ui.label(
+                        RichText::new(format!("{}: {backend_text}", t.active_backend_label))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.heading(t.settings_language_heading);
+                ui.horizontal(|ui| {
+                    for l in Language::ALL {
+                        if ui
+                            .selectable_label(self.lang == l, l.name())
+                            .clicked()
+                        {
+                            self.set_language(l);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.heading(t.settings_privacy_heading);
+                ui.label(RichText::new(t.settings_privacy_note).small().color(theme::TEXT_MUTED));
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(t.close_btn).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        self.show_settings = open;
+        if settings_changed {
+            self.settings.save();
+        }
+    }
 }
 
 impl eframe::App for FuwApp {
@@ -2106,6 +2557,7 @@ impl eframe::App for FuwApp {
             .map(|i| i.path.clone())
             .unwrap_or_default();
         self.image_loader.poll(&protect);
+        self.ai_upscaler.poll();
         self.thumbnails.begin_frame();
         if let Some(vp) = &mut self.video_player {
             vp.update(&ctx);
@@ -2124,6 +2576,7 @@ impl eframe::App for FuwApp {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.stop_video();
+        self.ai_upscaler.shutdown();
         if let (Some(gl), Some(renderer)) = (gl, &self.gl_renderer) {
             renderer.lock().unwrap_or_else(|e| e.into_inner()).destroy(gl);
         }
@@ -2134,6 +2587,7 @@ impl eframe::App for FuwApp {
 impl Drop for FuwApp {
     fn drop(&mut self) {
         self.stop_video();
+        self.ai_upscaler.shutdown();
         ffmpeg::kill_all();
     }
 }

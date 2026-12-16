@@ -7,7 +7,10 @@ static FFMPEG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, ImageBuffer, Rgba, RgbaImage};
-use fuw_media_reproducer::{exif_info, ffmpeg, image_loader, media, thumbnails, video_player};
+use fuw_media_reproducer::settings::AiModelId;
+use fuw_media_reproducer::{
+    ai_upscaler, exif_info, ffmpeg, image_loader, media, thumbnails, video_player,
+};
 
 struct TempDir(PathBuf);
 
@@ -215,4 +218,41 @@ fn video_1440p_preserves_native_resolution_and_bt709_yuv() {
     assert_eq!(yuv.len(), 2560 * 1440 * 3 / 2);
 
     assert_eq!(ffmpeg::live_children(), 0);
+}
+
+#[test]
+#[ignore = "downloads 1.7 MB ClearReality 4x ONNX model from Hugging Face and runs GPU DirectML inference"]
+fn ai_super_res_download_and_directml_upscale_e2e() {
+    let tmp = TempDir::new("fuw_ai_e2e");
+    let model_file = ai_upscaler::download_model_blocking(AiModelId::ClearReality4x, tmp.path())
+        .expect("download & verify 4x-ClearRealityV1 onnx model");
+    assert!(ai_upscaler::is_model_installed_at(&model_file));
+
+    // Create a 64x64 synthetic diagonal-edge image with one translucent pixel.
+    let mut img: RgbaImage = ImageBuffer::new(64, 64);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let px = if x > y {
+                Rgba([230, 180, 60, 255])
+            } else {
+                Rgba([24, 48, 96, 255])
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+    img.put_pixel(10, 50, Rgba([200, 100, 50, 96]));
+
+    let (out, backend) = ai_upscaler::upscale_image_with_model(&model_file, &img)
+        .expect("run 4x AI super-resolution");
+    eprintln!("AI backend used: {backend}, output size: {}x{}", out.width(), out.height());
+    assert_eq!((out.width(), out.height()), (256, 256));
+    #[cfg(windows)]
+    assert_eq!(backend, ai_upscaler::BACKEND_DIRECTML);
+
+    // Output must be non-uniform (bright top-right vs dark bottom-left) and preserve alpha.
+    let top_right = out.get_pixel(240, 16);
+    let bot_left = out.get_pixel(16, 240);
+    assert!(top_right[0] > bot_left[0] + 80, "{top_right:?} vs {bot_left:?}");
+    let alpha_sample = out.get_pixel(42, 202)[3];
+    assert!(alpha_sample < 200, "expected preserved alpha < 200, got {alpha_sample}");
 }

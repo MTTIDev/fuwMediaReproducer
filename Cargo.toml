@@ -10,8 +10,11 @@ keywords = ["image-viewer", "video-player", "gallery", "offline", "privacy"]
 categories = ["multimedia", "gui"]
 publish = false
 
-# PRIVACY: this crate intentionally depends on ZERO networking crates
-# (no reqwest / hyper / ureq / curl / tokio-net ...). Everything runs offline.
+# PRIVACY: this crate intentionally depends on ZERO Rust networking crates
+# (no reqwest / hyper / ureq / curl / tokio-net). Media viewing runs 100%
+# offline with ONNX telemetry disabled; optional AI super-resolution `.onnx`
+# weights are fetched via system `curl` only if the user enables Option 2
+# in Settings and are verified against pinned SHA-256 hashes.
 
 [lib]
 name = "fuw_media_reproducer"
@@ -33,6 +36,11 @@ walkdir = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 kamadak-exif = "0.6"
 moxcms = "0.8"
+sha2 = "0.10"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs"] }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "directml"] }
 
 [profile.release]
 opt-level = 3

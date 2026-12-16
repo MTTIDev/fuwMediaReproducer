@@ -4,7 +4,8 @@
 //! - Exact bit-for-bit 1:1 `texelFetch` at 100% physical zoom (with pixel-grid snapping)
 //! - Linear-light Lanczos-2 mipmap pyramid generation via offscreen FBO
 //! - Linear-light Lanczos-3 downscaling with anti-ringing
-//! - Linear-light Catmull-Rom bicubic upscaling with anti-ringing (and pixel grid at >=6x)
+//! - Two-pass linear-light AMD FSR 1.0 (EASU + perceptual RCAS) smart upscaling
+//! - Dedicated AI 4x overlay layer with supersampled presentation
 //! - GPU YUV420p / YUV444p -> sRGB conversion with 4x4 Catmull-Rom chroma upsampling
 //!   and exact BT.601 / BT.709 / BT.2020 matrices and TV/Full range handling.
 
@@ -25,7 +26,7 @@ pub enum FilterMode {
 impl FilterMode {
     pub fn label(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (FilterMode::SharpLanczos, _) => "Lanczos",
+            (FilterMode::SharpLanczos, _) => "Smart",
             (FilterMode::PixelNearest, Language::En) => "Pixels",
             (FilterMode::PixelNearest, Language::Es) => "Píxeles",
         }
@@ -33,8 +34,8 @@ impl FilterMode {
 
     pub fn description(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (FilterMode::SharpLanczos, Language::En) => "Linear Lanczos-3 + anti-ringing",
-            (FilterMode::SharpLanczos, Language::Es) => "Lanczos-3 lineal + anti-ringing",
+            (FilterMode::SharpLanczos, Language::En) => "Linear Lanczos-3 + FSR EASU/RCAS",
+            (FilterMode::SharpLanczos, Language::Es) => "Lanczos-3 + FSR EASU/RCAS lineal",
             (FilterMode::PixelNearest, Language::En) => "Exact pixels (nearest neighbor)",
             (FilterMode::PixelNearest, Language::Es) => "Píxeles exactos (vecino más cercano)",
         }
@@ -383,8 +384,6 @@ void main() {{
     vec4 lin_rgba;
     if (u_filter_mode == 1 || abs(u_phys_scale - 1.0) < 0.002) {{
         lin_rgba = sample_nearest_exact(v_tc);
-    }} else if (u_phys_scale >= 6.0) {{
-        lin_rgba = sample_nearest_exact(v_tc);
     }} else if (u_phys_scale > 1.0) {{
         lin_rgba = sample_bicubic_linear(v_tc);
     }} else {{
@@ -401,6 +400,232 @@ void main() {{
     }}
 
     frag_color = vec4(linear_to_srgb(final_lin), 1.0);
+}}
+"#
+    )
+}
+
+fn easu_frag_src() -> String {
+    format!(
+        r#"#version 330 core
+{SRGB_HELPERS}
+in vec2 v_tc;
+uniform sampler2D u_tex;
+uniform vec2 u_tex_size;
+uniform vec3 u_bg_linear;
+uniform vec2 u_clip_origin;
+out vec4 frag_color;
+
+float easu_luma(vec3 lin_rgb) {{
+    vec3 g = linear_to_srgb(lin_rgb);
+    return 0.299 * g.r + 0.587 * g.g + 0.114 * g.b;
+}}
+
+void easu_set(inout vec2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE) {{
+    float len_x = max(abs(lD - lA), abs(lA - lC));
+    float dir_x = lD - lC;
+    dir.x += dir_x * w;
+    len_x = clamp(abs(dir_x) / max(len_x, 1e-5), 0.0, 1.0);
+    len += len_x * len_x * w;
+
+    float len_y = max(abs(lE - lA), abs(lA - lB));
+    float dir_y = lE - lB;
+    dir.y += dir_y * w;
+    len_y = clamp(abs(dir_y) / max(len_y, 1e-5), 0.0, 1.0);
+    len += len_y * len_y * w;
+}}
+
+vec4 fetch_lin(ivec2 base, int dx, int dy, ivec2 sz) {{
+    ivec2 c = clamp(base + ivec2(dx, dy), ivec2(0), sz - 1);
+    vec4 s = texelFetch(u_tex, c, 0);
+    return vec4(srgb_to_linear(s.rgb), s.a);
+}}
+
+void easu_tap(
+    inout vec3 acc_rgb,
+    inout float acc_a,
+    inout float acc_w,
+    vec2 off,
+    vec2 dir,
+    vec2 len2,
+    float lob,
+    float clp,
+    vec4 c
+) {{
+    vec2 v;
+    v.x = (off.x * dir.x) + (off.y * dir.y);
+    v.y = (off.x * (-dir.y)) + (off.y * dir.x);
+    v *= len2;
+    float d2 = min(dot(v, v), clp);
+    float w_base = 1.5625 * pow(0.4 * d2 - 1.0, 2.0) - 0.5625;
+    float w_win = lob * d2 - 1.0;
+    float w = w_base * w_win * w_win;
+    acc_rgb += c.rgb * (c.a * w);
+    acc_a += c.a * w;
+    acc_w += w;
+}}
+
+void main() {{
+    ivec2 sz = ivec2(u_tex_size);
+    vec2 pp = v_tc * u_tex_size - 0.5;
+    vec2 fp = floor(pp);
+    ivec2 base = ivec2(fp);
+    vec2 p = pp - fp;
+
+    // 12-tap neighborhood:
+    //      b   c
+    //  e   f   g   h
+    //  i   j   k   l
+    //      n   o
+    vec4 b = fetch_lin(base,  0, -1, sz);
+    vec4 c = fetch_lin(base,  1, -1, sz);
+    vec4 e = fetch_lin(base, -1,  0, sz);
+    vec4 f = fetch_lin(base,  0,  0, sz);
+    vec4 g = fetch_lin(base,  1,  0, sz);
+    vec4 h = fetch_lin(base,  2,  0, sz);
+    vec4 i = fetch_lin(base, -1,  1, sz);
+    vec4 j = fetch_lin(base,  0,  1, sz);
+    vec4 k = fetch_lin(base,  1,  1, sz);
+    vec4 l = fetch_lin(base,  2,  1, sz);
+    vec4 n = fetch_lin(base,  0,  2, sz);
+    vec4 o = fetch_lin(base,  1,  2, sz);
+
+    float lB = easu_luma(b.rgb);
+    float lC = easu_luma(c.rgb);
+    float lE = easu_luma(e.rgb);
+    float lF = easu_luma(f.rgb);
+    float lG = easu_luma(g.rgb);
+    float lH = easu_luma(h.rgb);
+    float lI = easu_luma(i.rgb);
+    float lJ = easu_luma(j.rgb);
+    float lK = easu_luma(k.rgb);
+    float lL = easu_luma(l.rgb);
+    float lN = easu_luma(n.rgb);
+    float lO = easu_luma(o.rgb);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    float s_w = (1.0 - p.x) * (1.0 - p.y);
+    float t_w = p.x * (1.0 - p.y);
+    float u_w = (1.0 - p.x) * p.y;
+    float v_w = p.x * p.y;
+
+    easu_set(dir, len, s_w, lF, lB, lE, lG, lJ);
+    easu_set(dir, len, t_w, lG, lC, lF, lH, lK);
+    easu_set(dir, len, u_w, lJ, lF, lI, lK, lN);
+    easu_set(dir, len, v_w, lK, lG, lJ, lL, lO);
+
+    float dir2 = dot(dir, dir);
+    if (dir2 < (1.0 / 32768.0)) {{
+        dir = vec2(1.0, 0.0);
+    }} else {{
+        dir *= inversesqrt(dir2);
+    }}
+
+    len = clamp(len * 0.5, 0.0, 1.0);
+    len *= len;
+
+    float stretch = 1.0 / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+
+    vec3 c_min = min(min(f.rgb, g.rgb), min(j.rgb, k.rgb));
+    vec3 c_max = max(max(f.rgb, g.rgb), max(j.rgb, k.rgb));
+
+    vec3 acc_rgb = vec3(0.0);
+    float acc_a = 0.0;
+    float acc_w = 0.0;
+
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 0.0, -1.0) - p, dir, len2, lob, clp, b);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 1.0, -1.0) - p, dir, len2, lob, clp, c);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2(-1.0,  0.0) - p, dir, len2, lob, clp, e);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 0.0,  0.0) - p, dir, len2, lob, clp, f);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 1.0,  0.0) - p, dir, len2, lob, clp, g);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 2.0,  0.0) - p, dir, len2, lob, clp, h);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2(-1.0,  1.0) - p, dir, len2, lob, clp, i);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 0.0,  1.0) - p, dir, len2, lob, clp, j);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 1.0,  1.0) - p, dir, len2, lob, clp, k);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 2.0,  1.0) - p, dir, len2, lob, clp, l);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 0.0,  2.0) - p, dir, len2, lob, clp, n);
+    easu_tap(acc_rgb, acc_a, acc_w, vec2( 1.0,  2.0) - p, dir, len2, lob, clp, o);
+
+    float out_a = (abs(acc_w) > 1e-6) ? clamp(acc_a / acc_w, 0.0, 1.0) : 0.0;
+    vec3 out_lin = (abs(acc_a) > 1e-6) ? clamp(acc_rgb / acc_a, c_min, c_max) : f.rgb;
+
+    if (out_a < 0.999) {{
+        ivec2 cell = ivec2(floor((gl_FragCoord.xy + u_clip_origin) / 10.0));
+        bool even = ((cell.x + cell.y) & 1) == 0;
+        vec3 chk = even ? vec3(0.086, 0.098, 0.133) : vec3(0.133, 0.153, 0.212);
+        vec3 bg = mix(u_bg_linear, srgb_to_linear(chk), 0.85);
+        out_lin = mix(bg, out_lin, out_a);
+    }}
+
+    frag_color = vec4(out_lin, 1.0);
+}}
+"#
+    )
+}
+
+fn rcas_frag_src() -> String {
+    format!(
+        r#"#version 330 core
+{SRGB_HELPERS}
+uniform sampler2D u_upscaled;
+uniform ivec2 u_clip_size;
+uniform vec2 u_clip_origin;
+uniform float u_phys_scale;
+uniform float u_sharpness;
+out vec4 frag_color;
+
+vec3 fetch_nb(ivec2 coord, ivec2 max_c, vec3 fallback_lin) {{
+    ivec2 c = clamp(coord, ivec2(0), max_c);
+    vec4 s = texelFetch(u_upscaled, c, 0);
+    vec3 lin = (s.a < 0.5) ? fallback_lin : s.rgb;
+    return linear_to_srgb(lin);
+}}
+
+float rcas_luma(vec3 c) {{
+    return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+}}
+
+void main() {{
+    ivec2 max_c = max(u_clip_size - 1, ivec2(0));
+    ivec2 p = clamp(ivec2(floor(gl_FragCoord.xy - u_clip_origin)), ivec2(0), max_c);
+    vec4 ce = texelFetch(u_upscaled, p, 0);
+    if (ce.a < 0.5 || u_sharpness <= 0.001) {{
+        frag_color = vec4(linear_to_srgb(ce.rgb), 1.0);
+        return;
+    }}
+
+    int step_px = max(1, int(round(clamp(u_phys_scale * 0.42, 1.0, 3.5))));
+    vec3 e = linear_to_srgb(ce.rgb);
+    vec3 b = fetch_nb(p + ivec2(0, -step_px), max_c, ce.rgb);
+    vec3 d = fetch_nb(p + ivec2(-step_px, 0), max_c, ce.rgb);
+    vec3 f = fetch_nb(p + ivec2(step_px, 0), max_c, ce.rgb);
+    vec3 h = fetch_nb(p + ivec2(0, step_px), max_c, ce.rgb);
+
+    vec3 min4 = min(min(b, d), min(f, h));
+    vec3 max4 = max(max(b, d), max(f, h));
+    vec3 mn = min(min4, e);
+    vec3 mx = max(max4, e);
+
+    vec3 hit_min = mn / max(4.0 * max4, vec3(1e-5));
+    vec3 hit_max = (1.0 - mx) / max(4.0 * (1.0 - min4), vec3(1e-5));
+    vec3 limit_vec = min(hit_min, hit_max);
+    float limit_amp = min(limit_vec.r, min(limit_vec.g, limit_vec.b));
+
+    float l_e = rcas_luma(e);
+    float l_min = min(min(rcas_luma(b), rcas_luma(d)), min(rcas_luma(f), rcas_luma(h)));
+    float l_max = max(max(rcas_luma(b), rcas_luma(d)), max(rcas_luma(f), rcas_luma(h)));
+    float l_avg = 0.25 * (rcas_luma(b) + rcas_luma(d) + rcas_luma(f) + rcas_luma(h));
+    float nz = clamp(1.0 - 0.5 * abs(l_e - l_avg) / max(l_max - l_min, 1e-4), 0.25, 1.0);
+
+    float max_lobe = 0.1875 * clamp(u_sharpness, 0.0, 1.0);
+    float lobe = -min(limit_amp, max_lobe) * nz;
+    vec3 out_srgb = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+
+    frag_color = vec4(out_srgb, 1.0);
 }}
 "#
     )
@@ -522,7 +747,24 @@ pub struct MediaGlRenderer {
     u_yuv_matrix: Option<glow::UniformLocation>,
     u_yuv_full_range: Option<glow::UniformLocation>,
 
+    easu_prog: ShaderProgram,
+    u_easu_quad: Option<glow::UniformLocation>,
+    u_easu_tex: Option<glow::UniformLocation>,
+    u_easu_tex_size: Option<glow::UniformLocation>,
+    u_easu_bg_linear: Option<glow::UniformLocation>,
+    u_easu_clip_origin: Option<glow::UniformLocation>,
+
+    rcas_prog: ShaderProgram,
+    u_rcas_quad: Option<glow::UniformLocation>,
+    u_rcas_upscaled: Option<glow::UniformLocation>,
+    u_rcas_clip_size: Option<glow::UniformLocation>,
+    u_rcas_clip_origin: Option<glow::UniformLocation>,
+    u_rcas_phys_scale: Option<glow::UniformLocation>,
+    u_rcas_sharpness: Option<glow::UniformLocation>,
+
+    upscale_tex: Option<(glow::Texture, i32, i32)>,
     image_slot: Option<ImageSlot>,
+    ai_slot: Option<ImageSlot>,
     video_slot: Option<VideoSlot>,
     destroyed: bool,
 }
@@ -537,6 +779,8 @@ impl MediaGlRenderer {
             let present_prog = ShaderProgram::new(gl, QUAD_VERT, &present_frag_src())?;
             let mip_prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &mip_frag_src())?;
             let yuv_prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &yuv_frag_src())?;
+            let easu_prog = ShaderProgram::new(gl, QUAD_VERT, &easu_frag_src())?;
+            let rcas_prog = ShaderProgram::new(gl, QUAD_VERT, &rcas_frag_src())?;
 
             let u_quad = gl.get_uniform_location(present_prog.program, "u_quad");
             let u_tex = gl.get_uniform_location(present_prog.program, "u_tex");
@@ -559,6 +803,19 @@ impl MediaGlRenderer {
             let u_yuv_is_420 = gl.get_uniform_location(yuv_prog.program, "u_is_420");
             let u_yuv_matrix = gl.get_uniform_location(yuv_prog.program, "u_matrix");
             let u_yuv_full_range = gl.get_uniform_location(yuv_prog.program, "u_full_range");
+
+            let u_easu_quad = gl.get_uniform_location(easu_prog.program, "u_quad");
+            let u_easu_tex = gl.get_uniform_location(easu_prog.program, "u_tex");
+            let u_easu_tex_size = gl.get_uniform_location(easu_prog.program, "u_tex_size");
+            let u_easu_bg_linear = gl.get_uniform_location(easu_prog.program, "u_bg_linear");
+            let u_easu_clip_origin = gl.get_uniform_location(easu_prog.program, "u_clip_origin");
+
+            let u_rcas_quad = gl.get_uniform_location(rcas_prog.program, "u_quad");
+            let u_rcas_upscaled = gl.get_uniform_location(rcas_prog.program, "u_upscaled");
+            let u_rcas_clip_size = gl.get_uniform_location(rcas_prog.program, "u_clip_size");
+            let u_rcas_clip_origin = gl.get_uniform_location(rcas_prog.program, "u_clip_origin");
+            let u_rcas_phys_scale = gl.get_uniform_location(rcas_prog.program, "u_phys_scale");
+            let u_rcas_sharpness = gl.get_uniform_location(rcas_prog.program, "u_sharpness");
 
             Ok(Self {
                 max_texture_side: max_side,
@@ -586,7 +843,22 @@ impl MediaGlRenderer {
                 u_yuv_is_420,
                 u_yuv_matrix,
                 u_yuv_full_range,
+                easu_prog,
+                u_easu_quad,
+                u_easu_tex,
+                u_easu_tex_size,
+                u_easu_bg_linear,
+                u_easu_clip_origin,
+                rcas_prog,
+                u_rcas_quad,
+                u_rcas_upscaled,
+                u_rcas_clip_size,
+                u_rcas_clip_origin,
+                u_rcas_phys_scale,
+                u_rcas_sharpness,
+                upscale_tex: None,
                 image_slot: None,
+                ai_slot: None,
                 video_slot: None,
                 destroyed: false,
             })
@@ -595,6 +867,40 @@ impl MediaGlRenderer {
 
     pub fn max_texture_side(&self) -> u32 {
         self.max_texture_side
+    }
+
+    unsafe fn upload_into_slot(
+        &self,
+        gl: &glow::Context,
+        slot_opt: &mut Option<ImageSlot>,
+        id: u64,
+        w: u32,
+        h: u32,
+        img: &RgbaImage,
+    ) -> Option<(glow::Texture, u32, u32, i32)> {
+        let need_upload = slot_opt
+            .as_ref()
+            .map(|s| s.frame_id != id || s.w != w || s.h != h)
+            .unwrap_or(true);
+        if need_upload {
+            let tex = match slot_opt.take() {
+                Some(slot) => slot.tex,
+                None => gl.create_texture().ok()?,
+            };
+            let max_lod = mip_levels_for(w, h);
+            upload_rgba_with_levels(gl, tex, w, h, max_lod, img.as_raw());
+            if max_lod > 0 {
+                self.build_linear_mips(gl, tex, w, h, max_lod);
+            }
+            *slot_opt = Some(ImageSlot {
+                tex,
+                frame_id: id,
+                w,
+                h,
+                max_lod,
+            });
+        }
+        slot_opt.as_ref().map(|s| (s.tex, s.w, s.h, s.max_lod))
     }
 
     /// Draws an image frame onto the viewport using the custom OpenGL 3.3 pipeline.
@@ -606,6 +912,7 @@ impl MediaGlRenderer {
         quad: [Pos2; 4],
         phys_scale: f32,
         filter: FilterMode,
+        sharpness: f32,
         bg_linear: [f32; 3],
         frame_id: u64,
         img: &RgbaImage,
@@ -622,46 +929,58 @@ impl MediaGlRenderer {
         unsafe {
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(Some(self.vao));
-
-            let need_upload = self
-                .image_slot
-                .as_ref()
-                .map(|s| s.frame_id != frame_id)
-                .unwrap_or(true);
-
-            if need_upload {
-                let tex = match self.image_slot.take() {
-                    Some(slot) => slot.tex,
-                    None => match gl.create_texture() {
-                        Ok(t) => t,
-                        Err(_) => return,
-                    },
-                };
-                let max_lod = mip_levels_for(w, h);
-                upload_rgba_with_levels(gl, tex, w, h, max_lod, img.as_raw());
-                if max_lod > 0 {
-                    self.build_linear_mips(gl, tex, w, h, max_lod);
-                }
-                self.image_slot = Some(ImageSlot {
-                    tex,
-                    frame_id,
-                    w,
-                    h,
-                    max_lod,
-                });
+            let mut slot_opt = self.image_slot.take();
+            let uploaded = self.upload_into_slot(gl, &mut slot_opt, frame_id, w, h, img);
+            self.image_slot = slot_opt;
+            if let Some((tex, sw, sh, max_lod)) = uploaded {
+                self.present_texture(
+                    gl, info, quad, tex, sw, sh, max_lod, phys_scale, filter, sharpness, bg_linear,
+                );
             }
+        }
+    }
 
-            if let Some(slot) = &self.image_slot {
+    /// Draws an AI-super-resolved crop overlay using its dedicated texture slot so
+    /// the underlying base image stays uploaded without churn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ai_overlay(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        quad: [Pos2; 4],
+        ai_phys_scale: f32,
+        sharpness: f32,
+        bg_linear: [f32; 3],
+        ai_seq: u64,
+        img: &RgbaImage,
+    ) {
+        if self.destroyed {
+            return;
+        }
+        let w = img.width().min(self.max_texture_side);
+        let h = img.height().min(self.max_texture_side);
+        if w == 0 || h == 0 || img.width() != w || img.height() != h {
+            return;
+        }
+
+        unsafe {
+            gl.disable(glow::BLEND);
+            gl.bind_vertex_array(Some(self.vao));
+            let mut slot_opt = self.ai_slot.take();
+            let uploaded = self.upload_into_slot(gl, &mut slot_opt, ai_seq, w, h, img);
+            self.ai_slot = slot_opt;
+            if let Some((tex, sw, sh, max_lod)) = uploaded {
                 self.present_texture(
                     gl,
                     info,
                     quad,
-                    slot.tex,
-                    slot.w,
-                    slot.h,
-                    slot.max_lod,
-                    phys_scale,
-                    filter,
+                    tex,
+                    sw,
+                    sh,
+                    max_lod,
+                    ai_phys_scale,
+                    FilterMode::SharpLanczos,
+                    sharpness * 0.4,
                     bg_linear,
                 );
             }
@@ -677,6 +996,7 @@ impl MediaGlRenderer {
         quad: [Pos2; 4],
         phys_scale: f32,
         filter: FilterMode,
+        sharpness: f32,
         bg_linear: [f32; 3],
         frame: &VideoFrame,
     ) {
@@ -799,6 +1119,7 @@ impl MediaGlRenderer {
                     if slot.mips_built { slot.max_lod } else { 0 },
                     phys_scale,
                     filter,
+                    sharpness,
                     bg_linear,
                 );
             }
@@ -913,9 +1234,75 @@ impl MediaGlRenderer {
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     }
 
+    unsafe fn ensure_upscale_tex(&mut self, gl: &glow::Context, w: i32, h: i32) -> Option<glow::Texture> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        if let Some((tex, tw, th)) = self.upscale_tex {
+            if tw == w && th == h {
+                return Some(tex);
+            }
+        }
+        let tex = match self.upscale_tex.take() {
+            Some((t, _, _)) => t,
+            None => gl.create_texture().ok()?,
+        };
+        configure_tex_nearest(gl, tex);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, 0);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA16F as i32,
+            w,
+            h,
+            0,
+            glow::RGBA,
+            glow::FLOAT,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(tex),
+            0,
+        );
+        if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    None,
+                    0,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.delete_texture(tex);
+                return None;
+            }
+        }
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        self.upscale_tex = Some((tex, w, h));
+        Some(tex)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn present_texture(
-        &self,
+        &mut self,
         gl: &glow::Context,
         info: &egui::PaintCallbackInfo,
         quad: [Pos2; 4],
@@ -925,6 +1312,7 @@ impl MediaGlRenderer {
         max_lod: i32,
         phys_scale: f32,
         filter: FilterMode,
+        sharpness: f32,
         bg_linear: [f32; 3],
     ) {
         let vp = info.viewport_in_pixels();
@@ -932,6 +1320,96 @@ impl MediaGlRenderer {
             return;
         }
         let clip = info.clip_rect_in_pixels();
+        if clip.width_px <= 0 || clip.height_px <= 0 {
+            return;
+        }
+
+        let mut vp_ndc = [0.0f32; 8];
+        for i in 0..4 {
+            let qx_px = quad[i].x * info.pixels_per_point;
+            let qy_px = quad[i].y * info.pixels_per_point;
+            vp_ndc[i * 2] = ((qx_px - vp.left_px as f32) / vp.width_px as f32) * 2.0 - 1.0;
+            vp_ndc[i * 2 + 1] = 1.0 - ((qy_px - vp.top_px as f32) / vp.height_px as f32) * 2.0;
+        }
+
+        if filter == FilterMode::SharpLanczos && phys_scale > 1.002 {
+            if let Some(up_tex) = self.ensure_upscale_tex(gl, clip.width_px, clip.height_px) {
+                let mut fbo_ndc = [0.0f32; 8];
+                for i in 0..4 {
+                    let qx_px = quad[i].x * info.pixels_per_point;
+                    let qy_px = quad[i].y * info.pixels_per_point;
+                    fbo_ndc[i * 2] =
+                        ((qx_px - clip.left_px as f32) / clip.width_px as f32) * 2.0 - 1.0;
+                    fbo_ndc[i * 2 + 1] =
+                        1.0 - ((qy_px - clip.top_px as f32) / clip.height_px as f32) * 2.0;
+                }
+
+                // Pass 1: Linear-light edge-directed FSR 1.0 EASU into offscreen clip FBO.
+                gl.disable(glow::SCISSOR_TEST);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(up_tex),
+                    0,
+                );
+                gl.viewport(0, 0, clip.width_px, clip.height_px);
+                gl.clear_color(bg_linear[0], bg_linear[1], bg_linear[2], 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+
+                gl.use_program(Some(self.easu_prog.program));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.uniform_2_f32_slice(self.u_easu_quad.as_ref(), &fbo_ndc);
+                gl.uniform_1_i32(self.u_easu_tex.as_ref(), 0);
+                gl.uniform_2_f32(self.u_easu_tex_size.as_ref(), w as f32, h as f32);
+                gl.uniform_3_f32(
+                    self.u_easu_bg_linear.as_ref(),
+                    bg_linear[0],
+                    bg_linear[1],
+                    bg_linear[2],
+                );
+                gl.uniform_2_f32(
+                    self.u_easu_clip_origin.as_ref(),
+                    clip.left_px as f32,
+                    clip.from_bottom_px as f32,
+                );
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+                // Pass 2: Perceptual RCAS sharpening onto default framebuffer.
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    clip.left_px,
+                    clip.from_bottom_px,
+                    clip.width_px,
+                    clip.height_px,
+                );
+
+                gl.use_program(Some(self.rcas_prog.program));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(up_tex));
+                gl.uniform_2_f32_slice(self.u_rcas_quad.as_ref(), &vp_ndc);
+                gl.uniform_1_i32(self.u_rcas_upscaled.as_ref(), 0);
+                gl.uniform_2_i32(self.u_rcas_clip_size.as_ref(), clip.width_px, clip.height_px);
+                gl.uniform_2_f32(
+                    self.u_rcas_clip_origin.as_ref(),
+                    clip.left_px as f32,
+                    clip.from_bottom_px as f32,
+                );
+                gl.uniform_1_f32(self.u_rcas_phys_scale.as_ref(), phys_scale);
+                gl.uniform_1_f32(self.u_rcas_sharpness.as_ref(), sharpness);
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.bind_vertex_array(None);
+                gl.use_program(None);
+                return;
+            }
+        }
+
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
         gl.enable(glow::SCISSOR_TEST);
@@ -942,19 +1420,11 @@ impl MediaGlRenderer {
             clip.height_px,
         );
 
-        let mut ndc = [0.0f32; 8];
-        for i in 0..4 {
-            let qx_px = quad[i].x * info.pixels_per_point;
-            let qy_px = quad[i].y * info.pixels_per_point;
-            ndc[i * 2] = ((qx_px - vp.left_px as f32) / vp.width_px as f32) * 2.0 - 1.0;
-            ndc[i * 2 + 1] = 1.0 - ((qy_px - vp.top_px as f32) / vp.height_px as f32) * 2.0;
-        }
-
         gl.use_program(Some(self.present_prog.program));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
 
-        gl.uniform_2_f32_slice(self.u_quad.as_ref(), &ndc);
+        gl.uniform_2_f32_slice(self.u_quad.as_ref(), &vp_ndc);
         gl.uniform_1_i32(self.u_tex.as_ref(), 0);
         gl.uniform_2_f32(self.u_tex_size.as_ref(), w as f32, h as f32);
         gl.uniform_1_f32(self.u_phys_scale.as_ref(), phys_scale);
@@ -986,7 +1456,13 @@ impl MediaGlRenderer {
         }
         self.destroyed = true;
         unsafe {
+            if let Some((tex, _, _)) = self.upscale_tex.take() {
+                gl.delete_texture(tex);
+            }
             if let Some(s) = self.image_slot.take() {
+                gl.delete_texture(s.tex);
+            }
+            if let Some(s) = self.ai_slot.take() {
                 gl.delete_texture(s.tex);
             }
             if let Some(s) = self.video_slot.take() {
@@ -1000,6 +1476,8 @@ impl MediaGlRenderer {
             gl.delete_program(self.present_prog.program);
             gl.delete_program(self.mip_prog.program);
             gl.delete_program(self.yuv_prog.program);
+            gl.delete_program(self.easu_prog.program);
+            gl.delete_program(self.rcas_prog.program);
         }
     }
 }

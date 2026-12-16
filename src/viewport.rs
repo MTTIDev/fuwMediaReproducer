@@ -191,16 +191,77 @@ impl Viewport {
     /// Logical screen-space corners of the media quad, matching UVs
     /// `(0,0) (1,0) (1,1) (0,1)` of the unrotated media.
     pub fn quad(&self, content: Vec2, rect: Rect, allow_upscale: bool, ppp: f32) -> [Pos2; 4] {
+        self.sub_quad(content, Vec2::ZERO, content, rect, allow_upscale, ppp)
+    }
+
+    /// Logical screen-space corners matching UVs `(0,0) (1,0) (1,1) (0,1)` for
+    /// the unrotated content sub-rectangle `[sub_min..sub_max]`.
+    pub fn sub_quad(
+        &self,
+        content: Vec2,
+        sub_min: Vec2,
+        sub_max: Vec2,
+        rect: Rect,
+        allow_upscale: bool,
+        ppp: f32,
+    ) -> [Pos2; 4] {
         let s = self.scale(content, rect.size(), allow_upscale, ppp);
-        let half = content * s * 0.5;
         let c = rect.center() + self.pan;
-        let local = [
-            vec2(-half.x, -half.y),
-            vec2(half.x, -half.y),
-            vec2(half.x, half.y),
-            vec2(-half.x, half.y),
+        let half = content * 0.5;
+        let corners = [
+            sub_min,
+            vec2(sub_max.x, sub_min.y),
+            sub_max,
+            vec2(sub_min.x, sub_max.y),
         ];
-        local.map(|v| c + rotate_vec(v, self.rotation))
+        corners.map(|p| c + rotate_vec((p - half) * s, self.rotation))
+    }
+
+    /// Bounding box `[x, y, w, h]` in unrotated content pixels of the currently
+    /// visible portion of `content` inside `rect`.
+    pub fn visible_content_rect(
+        &self,
+        content: Vec2,
+        rect: Rect,
+        allow_upscale: bool,
+        ppp: f32,
+    ) -> Option<[u32; 4]> {
+        if content.x <= 0.0 || content.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
+        let corners = [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in corners {
+            let cp = self.screen_to_content(p, content, rect, allow_upscale, ppp);
+            min_x = min_x.min(cp.x);
+            min_y = min_y.min(cp.y);
+            max_x = max_x.max(cp.x);
+            max_y = max_y.max(cp.y);
+        }
+        let cw = content.x.floor() as u32;
+        let ch = content.y.floor() as u32;
+        if cw == 0 || ch == 0 {
+            return None;
+        }
+        let x0 = (min_x.floor().max(0.0) as u32).min(cw);
+        let y0 = (min_y.floor().max(0.0) as u32).min(ch);
+        let x1 = (max_x.ceil().max(0.0) as u32).min(cw);
+        let y1 = (max_y.ceil().max(0.0) as u32).min(ch);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w == 0 || h == 0 {
+            None
+        } else {
+            Some([x0, y0, w, h])
+        }
     }
 
     /// Like [`Self::quad`], except when unrotated (`rotation % 4 == 0`) and
@@ -338,5 +399,33 @@ mod tests {
         assert!(approx(vp.pan, Vec2::ZERO));
         vp.set_physical_zoom(100.0, c, avail, true, 1.5);
         assert!((vp.physical_scale(c, avail, true, 1.5) - MAX_ZOOM).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sub_quad_and_visible_rect() {
+        let c = vec2(2000.0, 1000.0);
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 600.0));
+        let mut vp = Viewport {
+            mode: ZoomMode::Custom(2.0),
+            pan: vec2(-120.0, 80.0),
+            rotation: 0,
+        };
+        for rot in 0..4 {
+            vp.rotation = rot;
+            let q = vp.quad(c, rect, true, 1.0);
+            let sq = vp.sub_quad(c, Vec2::ZERO, c, rect, true, 1.0);
+            for i in 0..4 {
+                assert!(approx(q[i].to_vec2(), sq[i].to_vec2()), "rot={rot} corner={i}");
+            }
+        }
+
+        vp.rotation = 0;
+        let vis = vp.visible_content_rect(c, rect, true, 1.0).unwrap();
+        assert_eq!(vis, [860, 310, 400, 300]);
+
+        vp.rotation = 1;
+        let vis_rot = vp.visible_content_rect(c, rect, true, 1.0).unwrap();
+        assert_eq!(vis_rot[2], 300);
+        assert_eq!(vis_rot[3], 400);
     }
 }
