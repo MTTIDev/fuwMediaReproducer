@@ -23,10 +23,38 @@ if (-not (Test-Path -LiteralPath $SourceExe)) {
 $installDir = Join-Path $env:LOCALAPPDATA "fuwMediaReproducer"
 $installExe = Join-Path $installDir "fuwMediaReproducer.exe"
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-Copy-Item -LiteralPath $SourceExe -Destination $installExe -Force
+
+foreach ($stale in (Get-ChildItem -LiteralPath $installDir -Filter "*.old*" -File -ErrorAction SilentlyContinue)) {
+    Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction SilentlyContinue
+}
+
+function Install-FileSafe([string]$Src, [string]$Dst) {
+    if (Test-Path -LiteralPath $Dst) {
+        $srcHash = (Get-FileHash -LiteralPath $Src -Algorithm SHA256).Hash
+        $dstHash = (Get-FileHash -LiteralPath $Dst -Algorithm SHA256).Hash
+        if ($srcHash -eq $dstHash) {
+            return
+        }
+    }
+    try {
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    } catch [System.IO.IOException] {
+        $backup = "$Dst.old"
+        if (Test-Path -LiteralPath $backup) {
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $backup) {
+                $backup = "$Dst.old.$PID"
+            }
+        }
+        Move-Item -LiteralPath $Dst -Destination $backup -Force
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    }
+}
+
+Install-FileSafe $SourceExe $installExe
 $sourceDir = Split-Path -Parent $SourceExe
 foreach ($dll in (Get-ChildItem -LiteralPath $sourceDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)) {
-    Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $installDir $dll.Name) -Force
+    Install-FileSafe $dll.FullName (Join-Path $installDir $dll.Name)
 }
 $uninstallScriptSrc = Join-Path $PSScriptRoot "unregister-windows-default.ps1"
 $uninstallScriptDst = Join-Path $installDir "unregister-windows-default.ps1"
