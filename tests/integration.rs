@@ -1,0 +1,163 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use image::codecs::gif::GifEncoder;
+use image::{Delay, Frame, ImageBuffer, Rgba, RgbaImage};
+use lumenview::{exif_info, ffmpeg, image_loader, media, thumbnails, video_player};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_solid_png(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+    let img = ImageBuffer::from_pixel(w, h, Rgba(rgba));
+    img.save(path).expect("save png");
+}
+
+fn write_solid_jpg(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
+    let img = ImageBuffer::from_pixel(w, h, image::Rgb(rgb));
+    img.save(path).expect("save jpg");
+}
+
+fn write_anim_gif(path: &Path) {
+    let file = File::create(path).expect("create gif");
+    let mut enc = GifEncoder::new(file);
+    let colors = [
+        Rgba([255, 40, 40, 255]),
+        Rgba([40, 255, 40, 255]),
+        Rgba([40, 40, 255, 255]),
+    ];
+    for c in colors {
+        let buf: RgbaImage = ImageBuffer::from_pixel(32, 32, c);
+        let frame = Frame::from_parts(buf, 0, 0, Delay::from_numer_denom_ms(50, 1));
+        enc.encode_frame(frame).expect("encode gif frame");
+    }
+}
+
+#[test]
+fn scan_sort_and_filter_folder() {
+    let tmp = TempDir::new("lumen_scan");
+    let sub = tmp.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    write_solid_png(&tmp.path().join("img10.png"), 40, 30, [255, 0, 0, 255]);
+    write_solid_jpg(&tmp.path().join("img2.jpg"), 40, 30, [0, 255, 0]);
+    write_solid_png(&tmp.path().join("IMG_001.png"), 40, 30, [0, 0, 255, 255]);
+    fs::write(tmp.path().join("notes.txt"), b"ignore me").unwrap();
+    fs::write(sub.join("clip1.mp4"), b"dummy").unwrap();
+
+    let mut non_rec = media::scan_folder(tmp.path(), false);
+    media::sort_items(&mut non_rec, media::SortKey::Name, true);
+    let names: Vec<&str> = non_rec.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["img2.jpg", "img10.png", "IMG_001.png"]);
+
+    let mut rec = media::scan_folder(tmp.path(), true);
+    media::sort_items(&mut rec, media::SortKey::Name, true);
+    assert_eq!(rec.len(), 4);
+
+    let only_vids = media::filter_indices(&rec, media::Filter::Videos, "");
+    assert_eq!(only_vids.len(), 1);
+    assert_eq!(rec[only_vids[0]].name, "clip1.mp4");
+
+    let search_img = media::filter_indices(&rec, media::Filter::Images, "img_");
+    assert_eq!(search_img.len(), 1);
+    assert_eq!(rec[search_img[0]].name, "IMG_001.png");
+}
+
+#[test]
+fn decode_images_gif_thumbnails_and_exif() {
+    let tmp = TempDir::new("lumen_img");
+    let png = tmp.path().join("big.png");
+    let jpg = tmp.path().join("photo.jpg");
+    let gif = tmp.path().join("anim.gif");
+
+    write_solid_png(&png, 600, 300, [10, 120, 220, 255]);
+    write_solid_jpg(&jpg, 240, 180, [200, 100, 50]);
+    write_anim_gif(&gif);
+
+    let dec_png = image_loader::decode_file(&png, 4096).expect("decode png");
+    assert_eq!(dec_png.original_size, [600, 300]);
+    assert_eq!(dec_png.frames.len(), 1);
+
+    let dec_jpg = image_loader::decode_file(&jpg, 4096).expect("decode jpg");
+    assert_eq!(dec_jpg.original_size, [240, 180]);
+
+    let dec_gif = image_loader::decode_file(&gif, 4096).expect("decode gif");
+    assert_eq!(dec_gif.frames.len(), 3);
+
+    let thumb = thumbnails::make_image_thumbnail(&png, 200).expect("thumb");
+    assert!(thumb.width() <= 200 && thumb.height() <= 200);
+    assert_eq!(thumb.width(), 200);
+    assert_eq!(thumb.height(), 100);
+
+    // Plain synthetic PNG should gracefully return no EXIF fields.
+    assert!(exif_info::read_exif(&png).is_empty());
+}
+
+#[test]
+fn video_probe_decode_and_thumbnail_via_ffmpeg() {
+    if !ffmpeg::available() {
+        return;
+    }
+    let tmp = TempDir::new("lumen_vid");
+    let mp4 = tmp.path().join("sample.mp4");
+
+    let mut cmd = ffmpeg::ffmpeg();
+    cmd.args([
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=25:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+    ])
+    .arg(&mp4);
+
+    let status = cmd.status().expect("spawn ffmpeg generator");
+    assert!(status.success(), "ffmpeg sample generation failed");
+
+    let info = video_player::probe(&mp4).expect("probe sample mp4");
+    assert_eq!((info.width, info.height), (320, 240));
+    assert!(info.has_audio);
+    assert!(info.duration > 1.5 && info.duration < 2.5);
+
+    let (ow, oh) = video_player::output_size(info.width, info.height);
+    let frame = video_player::decode_frame_at(&mp4, 0.5, ow, oh).expect("decode frame");
+    assert_eq!(frame.len(), (ow * oh * 4) as usize);
+
+    let thumb = thumbnails::make_video_thumbnail(&mp4, 200).expect("video thumb");
+    assert!(thumb.width() <= 200 && thumb.height() <= 200);
+
+    assert_eq!(ffmpeg::live_children(), 0);
+}

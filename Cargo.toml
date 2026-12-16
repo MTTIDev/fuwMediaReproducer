@@ -1,0 +1,47 @@
+[package]
+name = "lumenview"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Mario Onetti"]
+description = "Fast, 100% private, pure-Rust native image & video viewer"
+readme = "README.md"
+keywords = ["image-viewer", "video-player", "gallery", "offline", "privacy"]
+categories = ["multimedia", "gui"]
+publish = false
+
+# PRIVACY: this crate intentionally depends on ZERO networking crates
+# (no reqwest / hyper / ureq / curl / tokio-net ...). Everything runs offline.
+
+[lib]
+name = "lumenview"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lumenview"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico", "tiff", "tga", "pnm", "qoi"] }
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+rfd = "0.18"
+trash = "5"
+crossbeam-channel = "0.5"
+serde_json = "1"
+walkdir = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+kamadak-exif = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
