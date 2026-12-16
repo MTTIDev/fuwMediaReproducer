@@ -1,10 +1,10 @@
 [package]
-name = "lumenview"
+name = "fuw-media-reproducer"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Mario Onetti"]
-description = "Fast, 100% private, pure-Rust native image & video viewer"
+description = "Fast, 100% private, pure-Rust native image & video viewer with OpenGL 3.3 Lanczos-3 and 4K YUV GPU rendering"
 readme = "README.md"
 keywords = ["image-viewer", "video-player", "gallery", "offline", "privacy"]
 categories = ["multimedia", "gui"]
@@ -14,11 +14,11 @@ publish = false
 # (no reqwest / hyper / ureq / curl / tokio-net ...). Everything runs offline.
 
 [lib]
-name = "lumenview"
+name = "fuw_media_reproducer"
 path = "src/lib.rs"
 
 [[bin]]
-name = "lumenview"
+name = "fuwMediaReproducer"
 path = "src/main.rs"
 
 [dependencies]

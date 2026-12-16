@@ -8,6 +8,8 @@ use std::time::SystemTime;
 
 use crossbeam_channel::{unbounded, Receiver};
 
+use crate::i18n::Language;
+
 /// Image file extensions (lower-case, without dot).
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "qoi", "ppm", "pgm",
@@ -156,12 +158,16 @@ pub enum SortKey {
 impl SortKey {
     pub const ALL: [SortKey; 4] = [SortKey::Name, SortKey::Modified, SortKey::Size, SortKey::Type];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            SortKey::Name => "Nombre",
-            SortKey::Modified => "Fecha",
-            SortKey::Size => "Tamaño",
-            SortKey::Type => "Tipo",
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (SortKey::Name, Language::En) => "Name",
+            (SortKey::Name, Language::Es) => "Nombre",
+            (SortKey::Modified, Language::En) => "Date",
+            (SortKey::Modified, Language::Es) => "Fecha",
+            (SortKey::Size, Language::En) => "Size",
+            (SortKey::Size, Language::Es) => "Tamaño",
+            (SortKey::Type, Language::En) => "Type",
+            (SortKey::Type, Language::Es) => "Tipo",
         }
     }
 }
@@ -177,11 +183,14 @@ pub enum Filter {
 impl Filter {
     pub const ALL: [Filter; 3] = [Filter::All, Filter::Images, Filter::Videos];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Filter::All => "Todos",
-            Filter::Images => "Imágenes",
-            Filter::Videos => "Vídeos",
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Filter::All, Language::En) => "All",
+            (Filter::All, Language::Es) => "Todos",
+            (Filter::Images, Language::En) => "Images",
+            (Filter::Images, Language::Es) => "Imágenes",
+            (Filter::Videos, Language::En) => "Videos",
+            (Filter::Videos, Language::Es) => "Vídeos",
         }
     }
 
@@ -279,7 +288,7 @@ pub fn spawn_scan(
 ) -> Receiver<ScanResult> {
     let (tx, rx) = unbounded();
     thread::Builder::new()
-        .name("lumen-scan".into())
+        .name("fuw-scan".into())
         .spawn(move || {
             let mut items = scan_folder(&dir, recursive);
             sort_items(&mut items, key, ascending);

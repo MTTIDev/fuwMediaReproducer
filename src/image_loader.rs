@@ -107,7 +107,7 @@ fn collect_animation<'a>(frames: image::Frames<'a>) -> Result<Vec<DecodedFrame>,
         }
     }
     if out.is_empty() {
-        return Err("animación sin fotogramas".into());
+        return Err("animation has no frames".into());
     }
     Ok(out)
 }
@@ -201,7 +201,7 @@ pub fn decode_with_image_crate(path: &Path) -> Result<DynamicImage, String> {
 /// (used for HEIC/HEIF/AVIF/JXL and anything the `image` crate rejects).
 pub fn decode_with_ffmpeg(path: &Path, max_side: Option<u32>) -> Result<DynamicImage, String> {
     if !ffmpeg::available() {
-        return Err("formato no soportado sin FFmpeg".into());
+        return Err("format unsupported without FFmpeg".into());
     }
     let mut cmd = ffmpeg::ffmpeg();
     cmd.arg("-i").arg(path).args(["-frames:v", "1", "-an", "-sn"]);
@@ -213,7 +213,7 @@ pub fn decode_with_ffmpeg(path: &Path, max_side: Option<u32>) -> Result<DynamicI
     cmd.args(["-f", "image2pipe", "-vcodec", "png", "-"]);
     let bytes = ffmpeg::run_capture(cmd).map_err(|e| format!("ffmpeg: {e}"))?;
     if bytes.is_empty() {
-        return Err("ffmpeg no produjo ningún fotograma".into());
+        return Err("ffmpeg produced no frame".into());
     }
     image::load_from_memory(&bytes).map_err(|e| e.to_string())
 }
@@ -343,7 +343,7 @@ impl ImageLoader {
             let generation = generation.clone();
             let ctx = ctx.clone();
             thread::Builder::new()
-                .name(format!("lumen-img-{i}"))
+                .name(format!("fuw-img-{i}"))
                 .spawn(move || {
                     while let Ok(req) = req_rx.recv() {
                         if req.generation != generation.load(Ordering::SeqCst) {

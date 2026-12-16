@@ -7,7 +7,7 @@ static FFMPEG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, ImageBuffer, Rgba, RgbaImage};
-use lumenview::{exif_info, ffmpeg, image_loader, media, thumbnails, video_player};
+use fuw_media_reproducer::{exif_info, ffmpeg, image_loader, media, thumbnails, video_player};
 
 struct TempDir(PathBuf);
 
@@ -60,7 +60,7 @@ fn write_anim_gif(path: &Path) {
 
 #[test]
 fn scan_sort_and_filter_folder() {
-    let tmp = TempDir::new("lumen_scan");
+    let tmp = TempDir::new("fuw_scan");
     let sub = tmp.path().join("sub");
     fs::create_dir_all(&sub).unwrap();
 
@@ -90,7 +90,7 @@ fn scan_sort_and_filter_folder() {
 
 #[test]
 fn decode_images_gif_thumbnails_and_exif() {
-    let tmp = TempDir::new("lumen_img");
+    let tmp = TempDir::new("fuw_img");
     let png = tmp.path().join("big.png");
     let jpg = tmp.path().join("photo.jpg");
     let gif = tmp.path().join("anim.gif");
@@ -124,7 +124,7 @@ fn video_probe_decode_and_thumbnail_via_ffmpeg() {
     if !ffmpeg::available() {
         return;
     }
-    let tmp = TempDir::new("lumen_vid");
+    let tmp = TempDir::new("fuw_vid");
     let mp4 = tmp.path().join("sample.mp4");
 
     let mut cmd = ffmpeg::ffmpeg();
@@ -172,7 +172,7 @@ fn video_1440p_preserves_native_resolution_and_bt709_yuv() {
     if !ffmpeg::available() {
         return;
     }
-    let tmp = TempDir::new("lumen_vid_1440p");
+    let tmp = TempDir::new("fuw_vid_1440p");
     let mp4 = tmp.path().join("qhd.mp4");
 
     let mut cmd = ffmpeg::ffmpeg();

@@ -109,7 +109,7 @@ pub fn make_image_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, Stri
 /// Generates a video thumbnail via `ffmpeg` (frame at ~1 s, or the first frame).
 pub fn make_video_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, String> {
     if !ffmpeg::available() {
-        return Err("FFmpeg no disponible".into());
+        return Err("FFmpeg unavailable".into());
     }
     let run = |seek: Option<&str>| -> Result<DynamicImage, String> {
         let mut cmd = ffmpeg::ffmpeg();
@@ -123,7 +123,7 @@ pub fn make_video_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, Stri
         cmd.args(["-f", "image2pipe", "-vcodec", "png", "-"]);
         let bytes = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;
         if bytes.is_empty() {
-            return Err("sin fotograma".into());
+            return Err("no frame produced".into());
         }
         image::load_from_memory(&bytes).map_err(|e| e.to_string())
     };
@@ -165,7 +165,7 @@ fn spawn_workers(
         let tx = tx.clone();
         let ctx = ctx.clone();
         thread::Builder::new()
-            .name(format!("lumen-thumb-{name}-{i}"))
+            .name(format!("fuw-thumb-{name}-{i}"))
             .spawn(move || {
                 while let Some(job) = queue.pop() {
                     let img = match kind {

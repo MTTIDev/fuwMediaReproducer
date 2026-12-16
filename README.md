@@ -1,79 +1,90 @@
-# LumenView
+# fuwMediaReproducer
 
-Visor nativo de imágenes y vídeos escrito en **Rust puro** (`eframe`/`egui` + `ffmpeg`/`ffprobe` locales + `rodio`), diseñado para explorar carpetas grandes (1.000+ archivos) de forma fluida y **100 % privada**.
+A fast, **100% private**, pure-Rust native image and video folder viewer (`eframe`/`egui` + OpenGL 3.3 Core + local `ffmpeg`/`ffprobe` + `rodio`), engineered to browse folders with 1,000+ media files effortlessly and render every image and video at maximum fidelity.
 
-## Privacidad garantizada (0 % red)
+## Guaranteed Privacy (100% Offline)
 
-- **Cero dependencias de red**: puedes comprobar directamente en [`Cargo.toml`](Cargo.toml) que no existe ningún crate HTTP/red (`reqwest`, `hyper`, `ureq`, etc.).
-- **Sin telemetría ni persistencia oculta**: todo el decodificado, generación de miniaturas, lectura EXIF y reproducción multimedia ocurre localmente en tu equipo.
-- **Limpieza garantizada**: cualquier proceso auxiliar local de `ffmpeg` / `ffprobe` se lanza en Windows con `CREATE_NO_WINDOW` (sin ventanas de consola emergentes) y se cierra automáticamente al cambiar de archivo o salir de la app.
+- **Zero networking dependencies**: verify directly in [`Cargo.toml`](Cargo.toml) that there are no HTTP/network crates (`reqwest`, `hyper`, `ureq`, etc.). Nothing ever phones home.
+- **No telemetry or cloud metadata lookups**: decoding, thumbnail generation, EXIF parsing, ICC color conversion, and video playback run strictly on your local machine.
+- **Clean child-process lifecycle**: local `ffmpeg` / `ffprobe` workers launch silently on Windows with `CREATE_NO_WINDOW` (no flashing console windows) and are deterministically terminated when switching files or closing the app.
 
-## Características principales
+## Reference-Grade Image & Video Quality
 
-- **Navegación rápida en carpetas grandes**: flechas izquierda/derecha sobre el visor, tira inferior de miniaturas virtualizada (`T`), cuadrícula de galería virtualizada (`G`) y salto rápido por índice (`#N` o deslizador) para carpetas con miles de archivos.
-- **Reproducción de vídeo con audio sincronizado**: barra de progreso con *seek*, `-5s / +5s`, avance fotograma a fotograma en pausa, velocidad (`0.5x`, `1x`, `1.5x`, `2x`), bucle (`L`), volumen y silencio (`M`).
-- **Zoom, paneo y rotación unificados** (tanto en fotos como en vídeos): rueda del ratón centrada en el cursor, arrastre con clic izquierdo, doble clic para alternar `Ajustar` ↔ `200 %`, zoom `+`/`-`, `1:1` tamaño real y rotación `90°` sin modificar los archivos en disco.
-- **Formatos soportados**:
-  - **Imágenes**: `jpg`, `jpeg`, `png`, `gif` (animado), `webp` (estático y animado), `bmp`, `ico`, `tif`, `tiff`, `tga`, `qoi`, `ppm`, `pgm`, `pbm`, además de `avif`, `heic`, `heif`, `jxl` vía `ffmpeg` local.
-  - **Vídeos**: `mp4`, `mkv`, `webm`, `mov`, `avi`, `wmv`, `flv`, `m4v`, `mpg`, `mpeg`, `ts`, `3gp`, `ogv`.
-- **Ordenación, filtrado y búsqueda**: orden natural (`img2` antes que `img10`), fecha, tamaño o extensión; filtro por Todos / Imágenes / Vídeos; búsqueda instantánea y escaneo opcional en subcarpetas.
-- **Utilidades prácticas**: panel de detalles y metadatos EXIF (`I`), copia de ruta / abrir en el Explorador, presentación automática (`S`), envío seguro a la Papelera de reciclaje (`Supr`), pantalla completa (`F` / `F11`) y arrastrar y soltar carpetas o archivos sobre la ventana.
+- **Custom OpenGL 3.3 Core linear-light renderer** ([`src/gl_renderer.rs`](src/gl_renderer.rs)): bypasses default `egui_glow` gamma-space box mipmaps and dithering.
+  - **Exact 1:1 physical pixels (`100%`)**: direct `texelFetch` with HiDPI physical-pixel grid snapping (`pixels_per_point` aware).
+  - **Downscaling (`Fit`)**: linear-light **Lanczos-3** + anti-ringing backed by an FBO-generated linear-light **Lanczos-2** mipmap pyramid (sampling level `0` untouched for scales between 50% and 100%).
+  - **Upscaling**: linear-light **Catmull-Rom bicubic** + anti-ringing (`1x`–`6x`) and sharp pixel grid at `>= 6x`. Toggle **Lanczos** vs **Pixels** anytime with `N`.
+- **Full-resolution images & ICC color management**: textures scale up to the GPU's `GL_MAX_TEXTURE_SIZE` (up to `16384×16384`), automatically converting embedded ICC profiles (Display P3, Adobe RGB, etc.) to sRGB via `moxcms` while preserving alpha and EXIF orientation.
+- **Native up to 4K GPU video pipeline**: decodes `yuv420p` / `yuv444p` (or `rgba` for alpha video) up to `4096 px`, performs **4×4 Catmull-Rom chroma upsampling** and exact **BT.601 / BT.709 / BT.2020** (Limited TV / Full PC range) conversion directly on the GPU, plus **HDR10 / HLG Hable tone-mapping** via `zscale`.
 
-## Requisitos y compilación
+## Key Features
 
-- **Rust** (`stable-x86_64-pc-windows-msvc` en Windows) con Visual Studio Build Tools.
-- **FFmpeg y FFprobe** disponibles en el `PATH` del sistema para reproducción de vídeo, miniaturas de vídeo y formatos de imagen extra (`HEIC`/`AVIF`/`JXL`). Si no están presentes, el visor de imágenes sigue funcionando al 100 %.
+- **Large-folder performance**: left/right navigation arrows on the canvas, horizontally virtualized thumbnail strip (`T`), vertically virtualized gallery grid (`G`), and instant `#N` index jump (`Ctrl+G`) + slider for folders with thousands of files.
+- **Synchronized video player**: play/pause (`Space`), smooth scrub seek bar, `-5s / +5s`, frame-by-frame stepping (`,` / `.`), speed (`0.5x`, `1x`, `1.5x`, `2x`), loop (`L`), volume & mute (`M`).
+- **Unified zoom, pan & rotation** for both images and videos: cursor-anchored mouse-wheel zoom, click-drag pan, double-click toggle (`Fit` ↔ `200%`), `1:1` actual pixels, and non-destructive `90°` rotation (`R` / `Shift+R`).
+- **Bilingual UI (`EN` / `ES`)**: defaults to **English**, with an instant **`EN` / `ES`** toggle in the top bar (saved locally).
+- **Filtering, sorting & utilities**: natural alphanumeric sorting (`img2` before `img10`), sort by name/date/size/type, filter by All / Images / Videos, instant filename search, optional subfolder scanning, slideshow (`S`), EXIF & media info drawer (`I`), Recycle Bin delete (`Del`), fullscreen (`F` / `F11`), and drag-and-drop.
+
+## Supported Formats
+
+- **Images**: `jpg`, `jpeg`, `png`, `gif` (animated), `webp` (static & animated), `bmp`, `ico`, `tif`, `tiff`, `tga`, `qoi`, `ppm`, `pgm`, `pbm`, plus `avif`, `heic`, `heif`, `jxl` via local `ffmpeg`.
+- **Videos**: `mp4`, `mkv`, `webm`, `mov`, `avi`, `wmv`, `flv`, `m4v`, `mpg`, `mpeg`, `ts`, `3gp`, `ogv`.
+
+## Requirements & Building
+
+- **Rust** (`stable-x86_64-pc-windows-msvc` on Windows with Visual Studio Build Tools).
+- **FFmpeg & FFprobe** on system `PATH` for video playback, video thumbnails, and extra image formats (`HEIC`/`AVIF`/`JXL`). Image viewing for standard formats works completely standalone.
 
 ```powershell
-# Compilar en modo release
+# Build release binary
 cargo build --release
 
-# Ejecutar pruebas
+# Run unit and integration tests
 cargo test
 
-# Abrir una carpeta o archivo directamente desde terminal
-.\target\release\lumenview.exe "C:\ruta\a\tu\carpeta"
+# Launch on a specific folder or file
+.\target\release\fuwMediaReproducer.exe "C:\path\to\your\media"
 ```
 
-## Establecer como aplicación predeterminada en Windows
+## Set as Default App on Windows 11
 
-Para instalar `lumenview.exe` en `%LOCALAPPDATA%\LumenView` y registrarlo en Windows 11 para todos los formatos de imagen y vídeo compatibles (y abrir directamente la página de aplicaciones predeterminadas de Windows):
+To install `fuwMediaReproducer.exe` into `%LOCALAPPDATA%\fuwMediaReproducer`, register all 31 supported image & video extensions in `HKCU`, and open Windows 11 **Default apps** directly on `fuwMediaReproducer`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\register-windows-default.ps1
 ```
 
-Si en algún momento quieres revertir el registro:
+To remove the Windows registry entries cleanly:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\unregister-windows-default.ps1
 ```
 
-## Atajos de teclado
+## Keyboard Shortcuts
 
-| Atajo | Acción |
+| Shortcut | Action |
 | --- | --- |
-| `←` / `→` o `A` / `D` | Archivo anterior / siguiente |
-| `Inicio` / `Fin` | Ir al primer / último archivo |
-| `Ctrl + G` | Enfocar caja de salto rápido (`#N`) |
-| `Rueda ratón` | Zoom centrado en el cursor |
-| `Arrastrar` / `Doble clic` | Mover vista / Alternar Ajustar ↔ 200 % |
-| `+` / `-` | Acercar / alejar zoom |
-| `0` / `1` | Ajustar a ventana / Píxeles exactos `1:1` |
-| `N` | Alternar filtro Lanczos-3 lineal / Píxeles exactos |
-| `R` / `Shift + R` | Rotar vista 90° derecha / izquierda |
-| `Espacio` | Reproducir/pausar vídeo (o siguiente foto) |
-| `,` / `.` | Fotograma anterior / siguiente (en pausa) |
-| `M` / `L` | Silenciar / Repetir vídeo en bucle |
-| `G` | Alternar Visor / Cuadrícula de galería |
-| `T` | Mostrar / ocultar tira de miniaturas |
-| `I` | Mostrar / ocultar panel de información y EXIF |
-| `S` | Iniciar / detener presentación automática |
-| `F` o `F11` | Pantalla completa |
-| `Supr` | Mover archivo actual a la Papelera |
-| `?` o `H` | Mostrar ventana de ayuda |
-| `Esc` | Cerrar modal o salir de pantalla completa |
+| `←` / `→` or `A` / `D` | Previous / next file |
+| `Home` / `End` | First / last file |
+| `Ctrl + G` | Focus quick jump (`#N`) |
+| `Mouse Wheel` | Cursor-anchored zoom |
+| `Drag` / `Double-click` | Pan view / Toggle `Fit` ↔ `200%` |
+| `+` / `-` | Zoom in / out |
+| `0` / `1` | Fit to window / Exact `1:1` physical pixels |
+| `N` | Toggle linear Lanczos-3 / Exact pixels |
+| `R` / `Shift + R` | Rotate 90° clockwise / counter-clockwise |
+| `Space` | Play/pause video (or next image) |
+| `,` / `.` | Previous / next frame (while paused) |
+| `M` / `L` | Mute / Loop video |
+| `G` | Toggle Viewer / Gallery grid |
+| `T` | Show / hide thumbnail strip |
+| `I` | Show / hide details & EXIF panel |
+| `S` | Start / stop slideshow |
+| `F` or `F11` | Toggle fullscreen |
+| `Delete` | Move current file to Recycle Bin |
+| `?` or `H` | Show shortcuts help window |
+| `Esc` | Close modal or exit fullscreen |
 
-## Licencia
+## License
 
-Distribuido bajo licencia [MIT](LICENSE).
+Licensed under the [MIT License](LICENSE).

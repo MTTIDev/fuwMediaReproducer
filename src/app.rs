@@ -1,4 +1,4 @@
-//! Main `eframe::App` implementation for LumenView.
+//! Main `eframe::App` implementation for `fuwMediaReproducer`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,9 +14,10 @@ use eframe::egui::{
 };
 use image::RgbaImage;
 
-use crate::exif_info;
+use crate::exif_info::{self, ExifField};
 use crate::ffmpeg;
 use crate::gl_renderer::{FilterMode, MediaGlRenderer};
+use crate::i18n::{self, Language};
 use crate::image_loader::{to_color_image, ImageLoader};
 use crate::media::{
     filter_indices, format_size, format_time, sort_items, spawn_scan, Filter, MediaItem,
@@ -38,7 +39,9 @@ pub enum ViewMode {
     Gallery,
 }
 
-pub struct LumenApp {
+pub struct FuwApp {
+    lang: Language,
+
     current_dir: Option<PathBuf>,
     recursive: bool,
     all_items: Vec<MediaItem>,
@@ -71,7 +74,7 @@ pub struct LumenApp {
     fallback_tex: Option<(u64, egui::TextureHandle)>,
     filter_mode: FilterMode,
     anim_started: Instant,
-    exif_cache: Option<(PathBuf, Vec<(String, String)>)>,
+    exif_cache: Option<(PathBuf, Vec<(ExifField, String)>)>,
 
     // Video playback & audio device
     audio_sink: Option<rodio::MixerDeviceSink>,
@@ -105,7 +108,7 @@ pub struct LumenApp {
     last_title: String,
 }
 
-impl LumenApp {
+impl FuwApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
@@ -127,8 +130,11 @@ impl LumenApp {
 
         let image_loader = ImageLoader::new(ctx, 4, max_image_side);
         let thumbnails = ThumbnailManager::new(ctx, ffmpeg::available());
+        let lang = i18n::load_saved();
 
         let mut app = Self {
+            lang,
+
             current_dir: None,
             recursive: false,
             all_items: Vec::new(),
@@ -184,7 +190,7 @@ impl LumenApp {
             skip_delete_confirm: false,
 
             toast: None,
-            last_title: String::from("LumenView"),
+            last_title: String::from("fuwMediaReproducer"),
         };
 
         if let Some(path) = initial_path {
@@ -192,6 +198,13 @@ impl LumenApp {
         }
 
         app
+    }
+
+    fn set_language(&mut self, lang: Language) {
+        if self.lang != lang {
+            self.lang = lang;
+            i18n::save(lang);
+        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -223,7 +236,7 @@ impl LumenApp {
                 }
             }
         } else {
-            self.show_toast("Ruta no encontrada");
+            self.show_toast(self.lang.t().path_not_found);
         }
     }
 
@@ -354,7 +367,6 @@ impl LumenApp {
                 vp.speed = self.video_speed;
                 self.video_player = Some(vp);
 
-                // Prefetch neighboring images even when currently viewing a video.
                 let neighbors = self.neighbor_image_paths(idx);
                 if let Some((first, rest)) = neighbors.split_first() {
                     self.image_loader.request(first, rest);
@@ -421,16 +433,17 @@ impl LumenApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
+        let app_name = self.lang.t().app_name;
         let new_title = match (self.selected_idx, self.current_item()) {
             (Some(i), Some(item)) => format!(
-                "LumenView — {} ({}/{})",
+                "{app_name} — {} ({}/{})",
                 item.name,
                 i + 1,
                 self.filtered_indices.len()
             ),
             _ => match &self.current_dir {
-                Some(dir) => format!("LumenView — {}", dir.display()),
-                None => String::from("LumenView"),
+                Some(dir) => format!("{app_name} — {}", dir.display()),
+                None => app_name.to_string(),
             },
         };
         if new_title != self.last_title {
@@ -458,7 +471,7 @@ impl LumenApp {
         let mut exts = Vec::with_capacity(IMAGE_EXTENSIONS.len() + VIDEO_EXTENSIONS.len());
         exts.extend_from_slice(IMAGE_EXTENSIONS);
         exts.extend_from_slice(VIDEO_EXTENSIONS);
-        let mut dlg = rfd::FileDialog::new().add_filter("Imágenes y vídeos", &exts);
+        let mut dlg = rfd::FileDialog::new().add_filter(self.lang.t().file_dialog_filter, &exts);
         if let Some(dir) = &self.current_dir {
             dlg = dlg.set_directory(dir);
         }
@@ -479,7 +492,6 @@ impl LumenApp {
     }
 
     fn perform_delete(&mut self, item: MediaItem, ctx: &egui::Context) {
-        // Release active handles to the file before sending it to the Recycle Bin.
         let deleting_active_video = self
             .video_player
             .as_ref()
@@ -491,8 +503,9 @@ impl LumenApp {
         self.image_loader.forget(&item.path);
         self.thumbnails.forget(&item.path);
 
+        let t = self.lang.t();
         if let Err(e) = trash::delete(&item.path) {
-            self.show_toast(format!("No se pudo mover a la papelera: {e}"));
+            self.show_toast(format!("{}: {e}", t.trash_failed_prefix));
             return;
         }
 
@@ -509,7 +522,7 @@ impl LumenApp {
             let next_idx = prev_filtered_idx.min(self.filtered_indices.len() - 1);
             self.select_index(next_idx, ctx, true);
         }
-        self.show_toast(format!("Movido a la Papelera: {}", item.name));
+        self.show_toast(format!("{}: {}", t.moved_to_trash_prefix, item.name));
     }
 
     fn current_content_size(&self) -> Option<Vec2> {
@@ -725,7 +738,12 @@ impl LumenApp {
                     FilterMode::SharpLanczos => FilterMode::PixelNearest,
                     FilterMode::PixelNearest => FilterMode::SharpLanczos,
                 };
-                self.show_toast(format!("Filtro: {}", self.filter_mode.description()));
+                let t = self.lang.t();
+                self.show_toast(format!(
+                    "{}: {}",
+                    t.filter_prefix,
+                    self.filter_mode.description(self.lang)
+                ));
             }
             if rot_cw {
                 self.viewport.rotate_cw();
@@ -779,19 +797,22 @@ impl LumenApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang;
+        let t = lang.t();
+
         egui::Panel::top("top_bar")
             .frame(theme::bar_frame())
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Carpeta").on_hover_text("Abrir carpeta").clicked() {
+                    if ui.button(t.open_folder_btn).on_hover_text(t.open_folder_tip).clicked() {
                         self.open_folder_dialog(ctx);
                     }
-                    if ui.button("Archivo").on_hover_text("Abrir imagen o vídeo").clicked() {
+                    if ui.button(t.open_file_btn).on_hover_text(t.open_file_tip).clicked() {
                         self.open_file_dialog(ctx);
                     }
                     if ui
-                        .checkbox(&mut self.recursive, "Subcarpetas")
-                        .on_hover_text("Incluir subcarpetas al escanear")
+                        .checkbox(&mut self.recursive, t.subfolders_chk)
+                        .on_hover_text(t.subfolders_tip)
                         .changed()
                     {
                         if let Some(dir) = self.current_dir.clone() {
@@ -804,15 +825,15 @@ impl LumenApp {
 
                     let gallery_active = self.view_mode == ViewMode::Gallery;
                     if ui
-                        .selectable_label(!gallery_active, "Visor")
-                        .on_hover_text("Modo visor (G)")
+                        .selectable_label(!gallery_active, t.viewer_btn)
+                        .on_hover_text(t.viewer_tip)
                         .clicked()
                     {
                         self.view_mode = ViewMode::Viewer;
                     }
                     if ui
-                        .selectable_label(gallery_active, "Galería")
-                        .on_hover_text("Cuadrícula virtualizada (G)")
+                        .selectable_label(gallery_active, t.gallery_btn)
+                        .on_hover_text(t.gallery_tip)
                         .clicked()
                     {
                         self.view_mode = ViewMode::Gallery;
@@ -821,7 +842,7 @@ impl LumenApp {
                     ui.separator();
 
                     for f in Filter::ALL {
-                        if ui.selectable_label(self.filter == f, f.label()).clicked()
+                        if ui.selectable_label(self.filter == f, f.label(lang)).clicked()
                             && self.filter != f
                         {
                             self.filter = f;
@@ -832,43 +853,41 @@ impl LumenApp {
 
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width(120.0)
-                            .hint_text("Buscar..."),
+                            .desired_width(116.0)
+                            .hint_text(t.search_hint),
                     );
                     if search_resp.changed() {
                         let keep = self.current_item().map(|i| i.path.clone());
                         self.rebuild_filtered(keep.as_deref(), ctx);
                     }
-                    if !self.search_query.is_empty() && ui.button("×").on_hover_text("Limpiar búsqueda").clicked() {
+                    if !self.search_query.is_empty()
+                        && ui.button("×").on_hover_text(t.clear_search_tip).clicked()
+                    {
                         self.search_query.clear();
                         let keep = self.current_item().map(|i| i.path.clone());
                         self.rebuild_filtered(keep.as_deref(), ctx);
                     }
 
                     egui::ComboBox::from_id_salt("sort_key")
-                        .width(86.0)
-                        .selected_text(self.sort_key.label())
+                        .width(84.0)
+                        .selected_text(self.sort_key.label(lang))
                         .show_ui(ui, |ui| {
                             for k in SortKey::ALL {
-                                if ui.selectable_value(&mut self.sort_key, k, k.label()).clicked() {
+                                if ui.selectable_value(&mut self.sort_key, k, k.label(lang)).clicked()
+                                {
                                     self.resort_items(ctx);
                                 }
                             }
                         });
 
-                    let dir_label = if self.sort_asc { "Asc" } else { "Desc" };
-                    if ui
-                        .button(dir_label)
-                        .on_hover_text("Cambiar sentido de orden")
-                        .clicked()
-                    {
+                    let dir_label = if self.sort_asc { t.sort_asc } else { t.sort_desc };
+                    if ui.button(dir_label).on_hover_text(t.sort_dir_tip).clicked() {
                         self.sort_asc = !self.sort_asc;
                         self.resort_items(ctx);
                     }
 
                     ui.separator();
 
-                    // Quick Jump (#N / Total + slider)
                     let total = self.filtered_indices.len();
                     ui.label(RichText::new("#").color(theme::TEXT_MUTED));
                     let jump_resp = ui.add_enabled(
@@ -901,17 +920,17 @@ impl LumenApp {
                     if self.view_mode == ViewMode::Viewer && total > 0 {
                         let ppp = ctx.pixels_per_point();
                         ui.separator();
-                        if ui.button("↺").on_hover_text("Rotar 90° izq (Shift+R)").clicked() {
+                        if ui.button("↺").on_hover_text(t.rot_ccw_tip).clicked() {
                             self.viewport.rotate_ccw();
                         }
-                        if ui.button("↻").on_hover_text("Rotar 90° der (R)").clicked() {
+                        if ui.button("↻").on_hover_text(t.rot_cw_tip).clicked() {
                             self.viewport.rotate_cw();
                         }
-                        if ui.button("−").on_hover_text("Alejar (-)").clicked() {
+                        if ui.button("−").on_hover_text(t.zoom_out_tip).clicked() {
                             self.zoom_step(0.8, ppp);
                         }
                         let zoom_label = match (self.viewport.mode, self.current_content_size()) {
-                            (ZoomMode::Fit, _) => "Ajustar".to_string(),
+                            (ZoomMode::Fit, _) => t.fit_btn.to_string(),
                             (ZoomMode::Custom(_), Some(c)) => {
                                 let ps = self.viewport.physical_scale(
                                     c,
@@ -925,25 +944,21 @@ impl LumenApp {
                                 format!("{}%", (s * ppp * 100.0).round() as i32)
                             }
                         };
-                        if ui
-                            .button(zoom_label)
-                            .on_hover_text("Restablecer ajuste a ventana (0)")
-                            .clicked()
-                        {
+                        if ui.button(zoom_label).on_hover_text(t.fit_tip).clicked() {
                             self.viewport.reset();
                         }
-                        if ui.button("+").on_hover_text("Acercar (+)").clicked() {
+                        if ui.button("+").on_hover_text(t.zoom_in_tip).clicked() {
                             self.zoom_step(1.25, ppp);
                         }
-                        if ui.button("1:1").on_hover_text("Píxeles exactos 1:1 (1)").clicked() {
+                        if ui.button("1:1").on_hover_text(t.actual_size_tip).clicked() {
                             self.set_actual_size(ppp);
                         }
                         if ui
                             .selectable_label(
                                 self.filter_mode == FilterMode::SharpLanczos,
-                                self.filter_mode.label(),
+                                self.filter_mode.label(lang),
                             )
-                            .on_hover_text(format!("{} (N)", self.filter_mode.description()))
+                            .on_hover_text(format!("{} (N)", self.filter_mode.description(lang)))
                             .clicked()
                         {
                             self.filter_mode = match self.filter_mode {
@@ -956,8 +971,8 @@ impl LumenApp {
                     ui.separator();
 
                     if ui
-                        .selectable_label(self.slideshow, "Auto")
-                        .on_hover_text("Presentación automática (S)")
+                        .selectable_label(self.slideshow, t.auto_btn)
+                        .on_hover_text(t.auto_tip)
                         .clicked()
                     {
                         self.slideshow = !self.slideshow;
@@ -979,35 +994,47 @@ impl LumenApp {
 
                     if self.view_mode == ViewMode::Viewer
                         && ui
-                            .selectable_label(self.show_filmstrip, "Tira")
-                            .on_hover_text("Tira de miniaturas (T)")
+                            .selectable_label(self.show_filmstrip, t.strip_btn)
+                            .on_hover_text(t.strip_tip)
                             .clicked()
                     {
                         self.show_filmstrip = !self.show_filmstrip;
                     }
                     if ui
-                        .selectable_label(self.show_info, "Info")
-                        .on_hover_text("Panel de detalles y EXIF (I)")
+                        .selectable_label(self.show_info, t.info_btn)
+                        .on_hover_text(t.info_tip)
                         .clicked()
                     {
                         self.show_info = !self.show_info;
                     }
                     if ui
-                        .add_enabled(self.current_item().is_some(), egui::Button::new("Papelera"))
-                        .on_hover_text("Mover a la Papelera (Supr)")
+                        .add_enabled(self.current_item().is_some(), egui::Button::new(t.trash_btn))
+                        .on_hover_text(t.trash_tip)
                         .clicked()
                     {
                         self.request_delete_current(ctx);
                     }
                     if ui
-                        .selectable_label(self.fullscreen, "Pantalla")
-                        .on_hover_text("Pantalla completa (F / F11)")
+                        .selectable_label(self.fullscreen, t.fullscreen_btn)
+                        .on_hover_text(t.fullscreen_tip)
                         .clicked()
                     {
                         self.toggle_fullscreen(ctx);
                     }
-                    if ui.button("?").on_hover_text("Atajos de teclado (?)").clicked() {
+                    if ui.button("?").on_hover_text(t.help_tip).clicked() {
                         self.show_help = !self.show_help;
+                    }
+
+                    ui.separator();
+
+                    for l in Language::ALL {
+                        if ui
+                            .selectable_label(self.lang == l, l.code())
+                            .on_hover_text(l.name())
+                            .clicked()
+                        {
+                            self.set_language(l);
+                        }
                     }
                 });
             });
@@ -1114,7 +1141,8 @@ impl LumenApp {
                             }
 
                             if item.is_video() {
-                                let badge_c = pos2(thumb_rect.right() - 10.0, thumb_rect.bottom() - 10.0);
+                                let badge_c =
+                                    pos2(thumb_rect.right() - 10.0, thumb_rect.bottom() - 10.0);
                                 painter.circle_filled(badge_c, 8.5, Color32::from_black_alpha(180));
                                 theme::paint_play_icon(painter, badge_c, 4.8, Color32::WHITE);
                             }
@@ -1135,6 +1163,9 @@ impl LumenApp {
         if !self.show_info {
             return;
         }
+        let lang = self.lang;
+        let t = lang.t();
+
         egui::Panel::right("info_drawer")
             .frame(theme::bar_frame())
             .resizable(true)
@@ -1142,10 +1173,10 @@ impl LumenApp {
             .min_size(230.0)
             .max_size(420.0)
             .show(ui, |ui| {
-                ui.heading("Detalles del archivo");
+                ui.heading(t.details_heading);
                 ui.separator();
                 let Some(item) = self.current_item().cloned() else {
-                    ui.label(RichText::new("Ningún archivo seleccionado").color(theme::TEXT_MUTED));
+                    ui.label(RichText::new(t.no_file_selected).color(theme::TEXT_MUTED));
                     return;
                 };
                 let idx_display = self.selected_idx.map(|i| i + 1).unwrap_or(0);
@@ -1159,64 +1190,89 @@ impl LumenApp {
                         .num_columns(2)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
-                            info_row(ui, "Posición", &format!("#{idx_display} de {total}"));
                             info_row(
                                 ui,
-                                "Tipo",
+                                t.info_position,
+                                &format!("#{idx_display} {} {total}", t.info_of),
+                            );
+                            info_row(
+                                ui,
+                                t.info_type,
                                 &format!(
                                     "{} (.{})",
-                                    if item.is_video() { "Vídeo" } else { "Imagen" },
+                                    if item.is_video() {
+                                        t.kind_video
+                                    } else {
+                                        t.kind_image
+                                    },
                                     item.ext.to_uppercase()
                                 ),
                             );
-                            info_row(ui, "Tamaño", &format_size(item.size));
+                            info_row(ui, t.info_size, &format_size(item.size));
                             if let Some(mtime) = item.modified {
                                 let dt: DateTime<Local> = mtime.into();
-                                info_row(ui, "Modificado", &dt.format("%Y-%m-%d %H:%M:%S").to_string());
+                                info_row(
+                                    ui,
+                                    t.info_modified,
+                                    &dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                );
                             }
 
                             if item.is_image() {
                                 if let Some(img) = self.image_loader.get(&item.path) {
                                     let [w, h] = img.original_size;
-                                    info_row(ui, "Resolución", &format!("{w} × {h} px"));
+                                    info_row(ui, t.info_resolution, &format!("{w} × {h} px"));
                                     info_row(
                                         ui,
-                                        "Color ICC",
+                                        t.info_icc_color,
                                         if img.icc_converted {
-                                            "Convertido a sRGB"
+                                            t.icc_converted
                                         } else {
-                                            "sRGB directo"
+                                            t.icc_direct_srgb
                                         },
                                     );
-                                    info_row(ui, "Escalado GPU", self.filter_mode.description());
+                                    info_row(
+                                        ui,
+                                        t.info_gpu_scaling,
+                                        self.filter_mode.description(lang),
+                                    );
                                     if img.is_animated() {
                                         info_row(
                                             ui,
-                                            "Animación",
+                                            t.info_animation,
                                             &format!(
-                                                "{} fotogramas ({:.1} s)",
+                                                "{} {} ({:.1} s)",
                                                 img.frames.len(),
+                                                t.frames_word,
                                                 img.total_duration.as_secs_f64()
                                             ),
                                         );
                                     }
                                     if img.via_ffmpeg {
-                                        info_row(ui, "Decodificador", "FFmpeg local");
+                                        info_row(ui, t.info_decoder, t.local_ffmpeg);
                                     }
                                 }
                             } else if let Some(vp) = &self.video_player {
                                 if let Some(vi) = &vp.info {
-                                    info_row(ui, "Resolución", &format!("{} × {} px", vi.width, vi.height));
-                                    let [ow, oh] = vp.out_dimensions();
-                                    if ow > 0 && (ow != vi.width || oh != vi.height) {
-                                        info_row(ui, "Salida vídeo", &format!("{ow} × {oh} px"));
-                                    }
-                                    info_row(ui, "Duración", &format_time(vi.duration));
-                                    info_row(ui, "FPS", &format!("{:.2}", vi.fps));
-                                    info_row(ui, "Códec vídeo", &vi.video_codec);
                                     info_row(
                                         ui,
-                                        "Píxel / Pipeline",
+                                        t.info_resolution,
+                                        &format!("{} × {} px", vi.width, vi.height),
+                                    );
+                                    let [ow, oh] = vp.out_dimensions();
+                                    if ow > 0 && (ow != vi.width || oh != vi.height) {
+                                        info_row(
+                                            ui,
+                                            t.info_video_output,
+                                            &format!("{ow} × {oh} px"),
+                                        );
+                                    }
+                                    info_row(ui, t.info_duration, &format_time(vi.duration));
+                                    info_row(ui, "FPS", &format!("{:.2}", vi.fps));
+                                    info_row(ui, t.info_video_codec, &vi.video_codec);
+                                    info_row(
+                                        ui,
+                                        t.info_pixel_pipeline,
                                         &format!("{} -> {}", vi.pix_fmt, vi.decode_format.label()),
                                     );
                                     let color_desc = if vi.is_hdr {
@@ -1226,16 +1282,16 @@ impl LumenApp {
                                     };
                                     info_row(
                                         ui,
-                                        "Colorimetría",
-                                        &format!("{color_desc} · {}", vi.range.label()),
+                                        t.info_colorimetry,
+                                        &format!("{color_desc} · {}", vi.range.label(lang)),
                                     );
                                     info_row(
                                         ui,
-                                        "Audio",
-                                        vi.audio_codec.as_deref().unwrap_or("Sin pista de audio"),
+                                        t.info_audio,
+                                        vi.audio_codec.as_deref().unwrap_or(t.no_audio_track),
                                     );
                                     if !vi.format_name.is_empty() {
-                                        info_row(ui, "Formato", &vi.format_name);
+                                        info_row(ui, t.info_format, &vi.format_name);
                                     }
                                     if let Some(br) = vi.bit_rate {
                                         info_row(ui, "Bitrate", &format!("{} kbps", br / 1000));
@@ -1258,14 +1314,14 @@ impl LumenApp {
                             if !fields.is_empty() {
                                 ui.add_space(10.0);
                                 ui.separator();
-                                ui.label(RichText::new("Metadatos EXIF").strong());
+                                ui.label(RichText::new(t.exif_heading).strong());
                                 ui.add_space(4.0);
                                 egui::Grid::new("exif_grid")
                                     .num_columns(2)
                                     .spacing([10.0, 5.0])
                                     .show(ui, |ui| {
                                         for (k, v) in fields {
-                                            info_row(ui, k, v);
+                                            info_row(ui, k.label(lang), v);
                                         }
                                     });
                             }
@@ -1274,15 +1330,15 @@ impl LumenApp {
 
                     ui.add_space(10.0);
                     ui.separator();
-                    ui.label(RichText::new("Ruta completa").color(theme::TEXT_MUTED).small());
+                    ui.label(RichText::new(t.full_path_label).color(theme::TEXT_MUTED).small());
                     ui.label(RichText::new(item.path.to_string_lossy().as_ref()).small());
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Copiar ruta").clicked() {
+                        if ui.button(t.copy_path_btn).clicked() {
                             ctx.copy_text(item.path.to_string_lossy().into_owned());
-                            self.show_toast("Ruta copiada al portapapeles");
+                            self.show_toast(t.path_copied);
                         }
-                        if ui.button("Abrir en Explorador").clicked() {
+                        if ui.button(t.open_explorer_btn).clicked() {
                             let arg = format!("/select,{}", item.path.display());
                             let _ = Command::new("explorer").arg(arg).spawn();
                         }
@@ -1301,6 +1357,7 @@ impl LumenApp {
     }
 
     fn render_viewer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.lang.t();
         let canvas_rect = ui.available_rect_before_wrap();
         self.last_canvas_size = canvas_rect.size();
 
@@ -1343,7 +1400,6 @@ impl LumenApp {
             },
         }
 
-        // Determine active media + content dimensions.
         let mut active_media: Option<ActiveMedia> = None;
         let mut status_msg: Option<(String, bool)> = None;
 
@@ -1361,9 +1417,9 @@ impl LumenApp {
                         size: content,
                     });
                 } else if let Some(err) = self.image_loader.error(&item.path) {
-                    status_msg = Some((format!("No se pudo abrir la imagen:\n{err}"), true));
+                    status_msg = Some((format!("{}\n{err}", t.image_open_err_prefix), true));
                 } else {
-                    status_msg = Some(("Cargando imagen...".into(), false));
+                    status_msg = Some((t.loading_image.into(), false));
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
             }
@@ -1375,15 +1431,14 @@ impl LumenApp {
                             size: sz,
                         });
                     } else if let Some(err) = &vp.error {
-                        status_msg = Some((format!("No se pudo reproducir el vídeo:\n{err}"), true));
+                        status_msg = Some((format!("{}\n{err}", t.video_play_err_prefix), true));
                     } else {
-                        status_msg = Some(("Abriendo vídeo...".into(), false));
+                        status_msg = Some((t.opening_video.into(), false));
                     }
                 }
             }
         }
 
-        // Canvas Zoom, Pan & Double-Click interaction (physical-pixel accurate)
         let ppp = ctx.pixels_per_point();
         let allow_upscale = item.is_video();
         if let Some(media) = active_media {
@@ -1551,7 +1606,6 @@ impl LumenApp {
             );
         }
 
-        // Paint left/right navigation arrows in floating Middle areas so they always sit above the canvas.
         if show_arrows {
             let mut go_prev = false;
             let mut go_next = false;
@@ -1565,7 +1619,7 @@ impl LumenApp {
                     if resp.hovered() {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if resp.on_hover_text("Anterior (← / A)").clicked() {
+                    if resp.on_hover_text(t.prev_tip).clicked() {
                         go_prev = true;
                     }
                 });
@@ -1579,7 +1633,7 @@ impl LumenApp {
                     if resp.hovered() {
                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    if resp.on_hover_text("Siguiente (→ / D)").clicked() {
+                    if resp.on_hover_text(t.next_tip).clicked() {
                         go_next = true;
                     }
                 });
@@ -1591,13 +1645,13 @@ impl LumenApp {
             }
         }
 
-        // Floating video controls bar
         if item.is_video() {
             self.render_video_controls(ctx, canvas_rect);
         }
     }
 
     fn render_video_controls(&mut self, ctx: &egui::Context, canvas_rect: Rect) {
+        let t = self.lang.t();
         let Some(vp) = &mut self.video_player else {
             return;
         };
@@ -1616,7 +1670,6 @@ impl LumenApp {
                     let dur = vp.duration().max(0.01);
                     let pos_now = self.scrub_pos.unwrap_or_else(|| vp.position()).clamp(0.0, dur);
 
-                    // Seek row
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format_time(pos_now))
@@ -1650,7 +1703,6 @@ impl LumenApp {
                         );
                     });
 
-                    // Buttons row
                     ui.horizontal_wrapped(|ui| {
                         let (play_rect, play_resp) =
                             ui.allocate_exact_size(vec2(32.0, 26.0), Sense::click());
@@ -1667,11 +1719,21 @@ impl LumenApp {
                             StrokeKind::Inside,
                         );
                         if vp.is_playing() {
-                            theme::paint_pause_icon(ui.painter(), play_rect.center(), 7.5, Color32::WHITE);
+                            theme::paint_pause_icon(
+                                ui.painter(),
+                                play_rect.center(),
+                                7.5,
+                                Color32::WHITE,
+                            );
                         } else {
-                            theme::paint_play_icon(ui.painter(), play_rect.center(), 7.0, Color32::WHITE);
+                            theme::paint_play_icon(
+                                ui.painter(),
+                                play_rect.center(),
+                                7.0,
+                                Color32::WHITE,
+                            );
                         }
-                        if play_resp.on_hover_text("Reproducir / Pausar (Espacio)").clicked() {
+                        if play_resp.on_hover_text(t.play_pause_tip).clicked() {
                             vp.toggle_play();
                         }
 
@@ -1681,21 +1743,17 @@ impl LumenApp {
                         if ui.button("+5s").clicked() {
                             vp.skip(5.0);
                         }
-                        if ui.button("<|").on_hover_text("Fotograma anterior (,)").clicked() {
+                        if ui.button("<|").on_hover_text(t.prev_frame_tip).clicked() {
                             vp.step_backward();
                         }
-                        if ui.button("|>").on_hover_text("Fotograma siguiente (.)").clicked() {
+                        if ui.button("|>").on_hover_text(t.next_frame_tip).clicked() {
                             vp.step_forward(ctx);
                         }
 
                         ui.separator();
 
                         let spd_label = format!("{}x", vp.speed);
-                        if ui
-                            .button(spd_label)
-                            .on_hover_text("Cambiar velocidad")
-                            .clicked()
-                        {
+                        if ui.button(spd_label).on_hover_text(t.speed_tip).clicked() {
                             let idx = SPEEDS
                                 .iter()
                                 .position(|s| (*s - vp.speed).abs() < 0.01)
@@ -1706,8 +1764,8 @@ impl LumenApp {
                         }
 
                         if ui
-                            .selectable_label(self.video_loop, "Bucle")
-                            .on_hover_text("Repetir vídeo (L)")
+                            .selectable_label(self.video_loop, t.loop_btn)
+                            .on_hover_text(t.loop_tip)
                             .clicked()
                         {
                             self.video_loop = !self.video_loop;
@@ -1716,10 +1774,14 @@ impl LumenApp {
 
                         ui.separator();
 
-                        let mute_label = if self.video_muted { "Silencio" } else { "Audio" };
+                        let mute_label = if self.video_muted {
+                            t.mute_btn
+                        } else {
+                            t.audio_btn
+                        };
                         if ui
                             .selectable_label(self.video_muted, mute_label)
-                            .on_hover_text("Silenciar (M)")
+                            .on_hover_text(t.mute_tip)
                             .clicked()
                         {
                             self.video_muted = !self.video_muted;
@@ -1730,7 +1792,7 @@ impl LumenApp {
                         let mut vol = self.video_volume;
                         if ui
                             .add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
-                            .on_hover_text("Volumen")
+                            .on_hover_text(t.volume_tip)
                             .changed()
                         {
                             self.video_volume = vol;
@@ -1742,25 +1804,23 @@ impl LumenApp {
     }
 
     fn render_empty_state(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: Rect) {
+        let t = self.lang.t();
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
-                    ui.heading(RichText::new("LumenView").size(28.0));
+                    ui.heading(RichText::new(t.app_name).size(28.0));
                     ui.add_space(6.0);
                     if self.scanning {
                         ui.label(
-                            RichText::new("Escaneando carpeta...")
+                            RichText::new(t.scanning_folder)
                                 .color(theme::TEXT_MUTED)
                                 .size(15.0),
                         );
                     } else if self.current_dir.is_some() && !self.all_items.is_empty() {
-                        ui.label(
-                            RichText::new("Ningún archivo coincide con el filtro o búsqueda actual.")
-                                .color(theme::TEXT_MUTED),
-                        );
+                        ui.label(RichText::new(t.no_filter_matches).color(theme::TEXT_MUTED));
                         ui.add_space(10.0);
-                        if ui.button("Limpiar filtros").clicked() {
+                        if ui.button(t.clear_filters_btn).clicked() {
                             self.filter = Filter::All;
                             self.search_query.clear();
                             self.rebuild_filtered(None, ctx);
@@ -1768,32 +1828,30 @@ impl LumenApp {
                     } else if let Some(dir) = &self.current_dir {
                         ui.label(
                             RichText::new(format!(
-                                "No se encontraron imágenes ni vídeos en:\n{}",
+                                "{}\n{}",
+                                t.no_media_found_prefix,
                                 dir.display()
                             ))
                             .color(theme::TEXT_MUTED),
                         );
                         ui.add_space(10.0);
-                        if ui.button("Abrir otra carpeta").clicked() {
+                        if ui.button(t.open_another_folder_btn).clicked() {
                             self.open_folder_dialog(ctx);
                         }
                     } else {
-                        ui.label(
-                            RichText::new("Visor nativo de imágenes y vídeos — 100% offline y privado")
-                                .color(theme::TEXT_MUTED),
-                        );
+                        ui.label(RichText::new(t.tagline).color(theme::TEXT_MUTED));
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Abrir carpeta...").clicked() {
+                            if ui.button(t.open_folder_ellipsis).clicked() {
                                 self.open_folder_dialog(ctx);
                             }
-                            if ui.button("Abrir archivo...").clicked() {
+                            if ui.button(t.open_file_ellipsis).clicked() {
                                 self.open_file_dialog(ctx);
                             }
                         });
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("También puedes arrastrar una carpeta o archivo aquí.")
+                            RichText::new(t.drop_hint)
                                 .color(theme::TEXT_MUTED)
                                 .small(),
                         );
@@ -1804,17 +1862,18 @@ impl LumenApp {
     }
 
     fn render_gallery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let t = self.lang.t();
         let total = self.filtered_indices.len();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(10.0);
-            ui.label(RichText::new(format!("{total} elementos")).color(theme::TEXT_MUTED));
+            ui.label(RichText::new(format!("{total} {}", t.items_suffix)).color(theme::TEXT_MUTED));
             ui.separator();
-            ui.label(RichText::new("Tamaño").color(theme::TEXT_MUTED));
+            ui.label(RichText::new(t.size_label).color(theme::TEXT_MUTED));
             ui.add(
                 egui::Slider::new(&mut self.gallery_thumb_size, 110.0..=280.0).show_value(false),
             );
-            if ui.button("Volver al visor").clicked() {
+            if ui.button(t.back_to_viewer_btn).clicked() {
                 self.view_mode = ViewMode::Viewer;
             }
         });
@@ -1887,7 +1946,7 @@ impl LumenApp {
                             if let Some(tex) = self.thumbnails.get(item) {
                                 paint_contained_tex(painter, &tex, thumb_rect);
                             } else {
-                                let label = if item.is_video() { "VÍDEO" } else { "..." };
+                                let label = if item.is_video() { t.video_badge } else { "..." };
                                 painter.text(
                                     thumb_rect.center(),
                                     Align2::CENTER_CENTER,
@@ -1934,33 +1993,31 @@ impl LumenApp {
     }
 
     fn render_modals_and_overlays(&mut self, ctx: &egui::Context) {
-        // Delete confirmation window
+        let t = self.lang.t();
+
         if let Some(item) = self.pending_delete.clone() {
             let mut cancel = false;
             let mut confirm = false;
-            egui::Window::new("Mover a la Papelera")
+            egui::Window::new(t.delete_modal_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(format!(
-                        "¿Mover \"{}\" a la Papelera de reciclaje?",
-                        item.name
+                        "{}{}{}",
+                        t.delete_confirm_prefix, item.name, t.delete_confirm_suffix
                     ));
                     ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut self.skip_delete_confirm,
-                        "No volver a preguntar en esta sesión",
-                    );
+                    ui.checkbox(&mut self.skip_delete_confirm, t.skip_confirm_chk);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(RichText::new("Mover a la Papelera").color(theme::DANGER))
+                            .button(RichText::new(t.delete_modal_title).color(theme::DANGER))
                             .clicked()
                         {
                             confirm = true;
                         }
-                        if ui.button("Cancelar").clicked() {
+                        if ui.button(t.cancel_btn).clicked() {
                             cancel = true;
                         }
                     });
@@ -1973,10 +2030,9 @@ impl LumenApp {
             }
         }
 
-        // Keyboard shortcuts help window
         if self.show_help {
             let mut open = self.show_help;
-            egui::Window::new("Atajos de teclado — LumenView")
+            egui::Window::new(t.help_modal_title)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -1987,29 +2043,7 @@ impl LumenApp {
                         .spacing([18.0, 6.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            let rows = [
-                                ("← / →  o  A / D", "Archivo anterior / siguiente"),
-                                ("Inicio / Fin", "Primer / último archivo"),
-                                ("Ctrl + G", "Ir al número de archivo (#N)"),
-                                ("Rueda ratón", "Zoom centrado en el cursor"),
-                                ("Arrastrar / Doble clic", "Mover imagen / Alternar zoom 200%"),
-                                ("+ / -", "Acercar / alejar zoom"),
-                                ("0  /  1", "Ajustar a ventana / Píxeles exactos 1:1"),
-                                ("N", "Alternar filtro Lanczos-3 / Píxeles exactos"),
-                                ("R  /  Shift + R", "Rotar 90° derecha / izquierda"),
-                                ("Espacio", "Reproducir o pausar vídeo (o siguiente foto)"),
-                                (",  /  .", "Fotograma anterior / siguiente (pausado)"),
-                                ("M  /  L", "Silenciar / Repetir vídeo en bucle"),
-                                ("G", "Alternar Visor / Cuadrícula de galería"),
-                                ("T", "Mostrar / ocultar tira de miniaturas"),
-                                ("I", "Mostrar / ocultar panel de detalles y EXIF"),
-                                ("S", "Iniciar / detener presentación automática"),
-                                ("F  o  F11", "Pantalla completa"),
-                                ("Supr", "Mover archivo actual a la Papelera"),
-                                ("?  o  H", "Mostrar esta ayuda"),
-                                ("Esc", "Cerrar diálogo o salir de pantalla completa"),
-                            ];
-                            for (k, d) in rows {
+                            for (k, d) in t.shortcuts {
                                 ui.label(RichText::new(k).monospace().strong());
                                 ui.label(d);
                                 ui.end_row();
@@ -2019,7 +2053,6 @@ impl LumenApp {
             self.show_help = open;
         }
 
-        // Drag-and-drop hover indicator
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
             let screen = ctx.viewport_rect();
             egui::Area::new(Id::unique("drop_overlay"))
@@ -2037,14 +2070,13 @@ impl LumenApp {
                     painter.text(
                         screen.center(),
                         Align2::CENTER_CENTER,
-                        "Suelta una carpeta o archivo multimedia aquí",
+                        t.drop_overlay_msg,
                         FontId::proportional(22.0),
                         Color32::WHITE,
                     );
                 });
         }
 
-        // Ephemeral toast
         if let Some((msg, since)) = &self.toast {
             if since.elapsed() > Duration::from_secs(3) {
                 self.toast = None;
@@ -2064,7 +2096,7 @@ impl LumenApp {
     }
 }
 
-impl eframe::App for LumenApp {
+impl eframe::App for FuwApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -2099,7 +2131,14 @@ impl eframe::App for LumenApp {
     }
 }
 
-impl LumenApp {
+impl Drop for FuwApp {
+    fn drop(&mut self) {
+        self.stop_video();
+        ffmpeg::kill_all();
+    }
+}
+
+impl FuwApp {
     fn ensure_fallback_image_tex(
         &mut self,
         ctx: &egui::Context,
@@ -2111,7 +2150,7 @@ impl LumenApp {
                 return tex.id();
             }
         }
-        let tex = ctx.load_texture("lumen-fallback", to_color_image(img), TextureOptions::LINEAR);
+        let tex = ctx.load_texture("fuw-fallback", to_color_image(img), TextureOptions::LINEAR);
         let tex_id = tex.id();
         self.fallback_tex = Some((id, tex));
         tex_id
@@ -2133,13 +2172,6 @@ fn bg_canvas_linear() -> [f32; 3] {
         srgb_u8_to_linear(theme::BG_CANVAS.g()),
         srgb_u8_to_linear(theme::BG_CANVAS.b()),
     ]
-}
-
-impl Drop for LumenApp {
-    fn drop(&mut self) {
-        self.stop_video();
-        ffmpeg::kill_all();
-    }
 }
 
 fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {

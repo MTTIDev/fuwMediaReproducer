@@ -1,4 +1,4 @@
-//! Minimalist dark UI theme and vector painting helpers for LumenView.
+//! Minimalist dark UI theme and vector painting helpers for `fuwMediaReproducer`.
 
 use eframe::egui::{
     self, pos2, vec2, Color32, CornerRadius, Margin, Mesh, Painter, Pos2, Shape, Stroke,

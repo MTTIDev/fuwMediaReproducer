@@ -26,6 +26,7 @@ use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, SendTimeoutError, S
 use eframe::egui;
 
 use crate::ffmpeg::{self, ManagedChild};
+use crate::i18n::Language;
 
 /// Longest side of decoded video frames (supports native 1080p, 1440p, and 4K UHD).
 pub const MAX_VIDEO_SIDE: u32 = 4096;
@@ -68,10 +69,12 @@ pub enum ColorRange {
 }
 
 impl ColorRange {
-    pub fn label(self) -> &'static str {
-        match self {
-            ColorRange::Limited => "Limitado (TV)",
-            ColorRange::Full => "Completo (PC)",
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (ColorRange::Limited, Language::En) => "Limited (TV)",
+            (ColorRange::Limited, Language::Es) => "Limitado (TV)",
+            (ColorRange::Full, Language::En) => "Full (PC)",
+            (ColorRange::Full, Language::Es) => "Completo (PC)",
         }
     }
 }
@@ -196,13 +199,13 @@ pub fn parse_probe_json(json: &str) -> Result<VideoInfo, String> {
         .find(|s| {
             s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0
         })
-        .ok_or("el archivo no contiene una pista de vídeo")?;
+        .ok_or("file does not contain a video stream")?;
     let audio = streams.iter().find(|s| s["codec_type"] == "audio");
 
     let mut width = video["width"].as_u64().unwrap_or(0) as u32;
     let mut height = video["height"].as_u64().unwrap_or(0) as u32;
     if width == 0 || height == 0 {
-        return Err("dimensiones de vídeo desconocidas".into());
+        return Err("unknown video dimensions".into());
     }
 
     // Rotation from side data (modern ffmpeg) or the legacy `rotate` tag.
@@ -298,7 +301,7 @@ pub fn parse_probe_json(json: &str) -> Result<VideoInfo, String> {
 /// Probes a video with `ffprobe` (no console window).
 pub fn probe(path: &Path) -> Result<VideoInfo, String> {
     if !ffmpeg::available() {
-        return Err("FFmpeg/FFprobe no encontrado en el PATH".into());
+        return Err("FFmpeg/FFprobe not found in PATH".into());
     }
     let mut cmd = ffmpeg::ffprobe();
     cmd.args([
@@ -396,7 +399,7 @@ pub fn decode_frame_at(path: &Path, t: f64, w: u32, h: u32) -> Result<Vec<u8>, S
     ]);
     let data = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;
     if data.len() != (w * h * 4) as usize {
-        return Err(format!("tamaño de fotograma inesperado: {}", data.len()));
+        return Err(format!("unexpected frame size: {}", data.len()));
     }
     Ok(data)
 }
@@ -419,7 +422,7 @@ pub fn decode_yuv420_frame_at(path: &Path, t: f64, w: u32, h: u32) -> Result<Vec
     let data = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;
     let expected = FrameFormat::Yuv420p.byte_len(w, h);
     if data.len() != expected {
-        return Err(format!("tamaño YUV inesperado: {} (esperado {expected})", data.len()));
+        return Err(format!("unexpected YUV size: {} (expected {expected})", data.len()));
     }
     Ok(data)
 }
@@ -459,7 +462,7 @@ impl VideoStream {
         let fps = info.fps;
         let frame_bytes = format.byte_len(w, h);
         let thread = thread::Builder::new()
-            .name("lumen-video-dec".into())
+            .name("fuw-video-dec".into())
             .spawn(move || {
                 let mut n: u64 = 0;
                 loop {
@@ -602,7 +605,7 @@ impl AudioStream {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = thread::Builder::new()
-            .name("lumen-audio-dec".into())
+            .name("fuw-audio-dec".into())
             .spawn(move || {
                 let mut raw = vec![0u8; 16 * 1024];
                 let mut carry: Vec<u8> = Vec::with_capacity(4);
@@ -759,7 +762,7 @@ impl VideoPlayer {
         let (tx, rx) = bounded(1);
         let p = path.to_path_buf();
         let _ = thread::Builder::new()
-            .name("lumen-probe".into())
+            .name("fuw-probe".into())
             .spawn(move || {
                 let _ = tx.send(probe(&p));
             });
@@ -865,7 +868,7 @@ impl VideoPlayer {
         match VideoStream::spawn(&self.path, t, w, h, &info) {
             Ok(v) => self.video = Some(v),
             Err(e) => {
-                self.error = Some(format!("No se pudo iniciar ffmpeg: {e}"));
+                self.error = Some(format!("Failed to start ffmpeg: {e}"));
                 return;
             }
         }
@@ -1029,7 +1032,7 @@ impl VideoPlayer {
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.error = Some("ffprobe falló".into());
+                    self.error = Some("ffprobe failed".into());
                     self.probe_rx = None;
                 }
             }

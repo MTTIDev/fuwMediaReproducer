@@ -1,4 +1,4 @@
-//! Reference-grade OpenGL 3.3 Core media renderer for LumenView.
+//! Reference-grade OpenGL 3.3 Core media renderer for `fuwMediaReproducer`.
 //!
 //! Bypasses `egui_glow`'s forced gamma-space box mipmaps and dithering to provide:
 //! - Exact bit-for-bit 1:1 `texelFetch` at 100% physical zoom (with pixel-grid snapping)
@@ -12,6 +12,7 @@ use eframe::egui::{self, Pos2};
 use eframe::glow::{self, HasContext};
 use image::RgbaImage;
 
+use crate::i18n::Language;
 use crate::video_player::{ColorMatrix, ColorRange, FrameFormat, VideoFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,17 +23,20 @@ pub enum FilterMode {
 }
 
 impl FilterMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            FilterMode::SharpLanczos => "Lanczos",
-            FilterMode::PixelNearest => "Píxeles",
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (FilterMode::SharpLanczos, _) => "Lanczos",
+            (FilterMode::PixelNearest, Language::En) => "Pixels",
+            (FilterMode::PixelNearest, Language::Es) => "Píxeles",
         }
     }
 
-    pub fn description(self) -> &'static str {
-        match self {
-            FilterMode::SharpLanczos => "Lanczos-3 lineal + anti-ringing",
-            FilterMode::PixelNearest => "Píxeles exactos (vecino más cercano)",
+    pub fn description(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (FilterMode::SharpLanczos, Language::En) => "Linear Lanczos-3 + anti-ringing",
+            (FilterMode::SharpLanczos, Language::Es) => "Lanczos-3 lineal + anti-ringing",
+            (FilterMode::PixelNearest, Language::En) => "Exact pixels (nearest neighbor)",
+            (FilterMode::PixelNearest, Language::Es) => "Píxeles exactos (vecino más cercano)",
         }
     }
 }

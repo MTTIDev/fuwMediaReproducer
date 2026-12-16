@@ -3,15 +3,15 @@
 use std::path::PathBuf;
 
 use eframe::egui;
-use lumenview::app::LumenApp;
-use lumenview::ffmpeg;
+use fuw_media_reproducer::app::FuwApp;
+use fuw_media_reproducer::ffmpeg;
 
 fn main() -> eframe::Result<()> {
     let initial_path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("LumenView")
+            .with_title("fuwMediaReproducer")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 420.0])
             .with_drag_and_drop(true),
@@ -19,9 +19,9 @@ fn main() -> eframe::Result<()> {
     };
 
     let res = eframe::run_native(
-        "LumenView",
+        "fuwMediaReproducer",
         options,
-        Box::new(move |cc| Ok(Box::new(LumenApp::new(cc, initial_path)))),
+        Box::new(move |cc| Ok(Box::new(FuwApp::new(cc, initial_path)))),
     );
 
     ffmpeg::kill_all();
