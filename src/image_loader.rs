@@ -1,5 +1,6 @@
-//! Asynchronous full-resolution image decoding with a bounded LRU cache,
-//! adjacent-item prefetching and stale-request cancellation.
+//! Asynchronous full-resolution image decoding with ICC-to-sRGB color
+//! management, bounded LRU cache, adjacent-item prefetching, and stale-request
+//! cancellation.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -11,18 +12,25 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, ColorImage};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 
 use crate::ffmpeg;
 use crate::media::FFMPEG_ONLY_IMAGE_EXTENSIONS;
 
 /// Maximum number of fully decoded images kept in the cache.
 pub const CACHE_MAX_ITEMS: usize = 16;
-/// Maximum total (GPU) bytes held by the cache.
-pub const CACHE_MAX_BYTES: usize = 384 * 1024 * 1024;
+/// Maximum total CPU bytes held by the decoded image cache.
+pub const CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 /// Upper bound for frames kept from a single animation.
 pub const MAX_ANIMATION_FRAMES: usize = 1000;
+
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_frame_id() -> u64 {
+    NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A decoded frame in CPU memory.
 pub struct DecodedFrame {
@@ -33,25 +41,28 @@ pub struct DecodedFrame {
 /// CPU-side decode result.
 pub struct DecodedImage {
     pub frames: Vec<DecodedFrame>,
-    /// Size of the source image (after EXIF orientation), before any downscale.
+    /// Size of the source image (after EXIF orientation), before any cap.
     pub original_size: [u32; 2],
     pub via_ffmpeg: bool,
+    pub icc_converted: bool,
 }
 
-/// GPU-side cached image.
+/// Cached full-resolution CPU image ready for direct GPU shader rendering.
 pub struct LoadedImage {
-    pub textures: Vec<TextureHandle>,
+    pub frames: Vec<Arc<RgbaImage>>,
+    pub frame_ids: Vec<u64>,
     pub delays: Vec<Duration>,
     pub total_duration: Duration,
-    pub texture_size: [usize; 2],
+    pub size: [u32; 2],
     pub original_size: [u32; 2],
     pub bytes: usize,
     pub via_ffmpeg: bool,
+    pub icc_converted: bool,
 }
 
 impl LoadedImage {
     pub fn is_animated(&self) -> bool {
-        self.textures.len() > 1
+        self.frames.len() > 1
     }
 
     /// Frame index to show `elapsed` after the animation started (loops).
@@ -73,15 +84,16 @@ impl LoadedImage {
 }
 
 fn frame_delay_from_ratio(numer: u32, denom: u32) -> Duration {
-    let ms = if denom == 0 { 0.0 } else { numer as f64 / denom as f64 };
-    // Browsers clamp tiny delays to 100 ms; do the same for <= 10 ms.
+    let ms = if denom == 0 {
+        0.0
+    } else {
+        numer as f64 / denom as f64
+    };
     let ms = if ms <= 10.0 { 100.0 } else { ms };
     Duration::from_micros((ms * 1000.0) as u64)
 }
 
-fn collect_animation<'a>(
-    frames: image::Frames<'a>,
-) -> Result<Vec<DecodedFrame>, String> {
+fn collect_animation<'a>(frames: image::Frames<'a>) -> Result<Vec<DecodedFrame>, String> {
     let mut out = Vec::new();
     for f in frames {
         let f = f.map_err(|e| e.to_string())?;
@@ -119,8 +131,45 @@ fn try_decode_animation(path: &Path, ext: &str) -> Option<Result<Vec<DecodedFram
     }
 }
 
-/// Decodes a still image with the pure-Rust `image` crate, honouring EXIF orientation.
-pub fn decode_with_image_crate(path: &Path) -> Result<DynamicImage, String> {
+/// Converts `rgba` from an embedded RGB ICC profile into standard sRGB,
+/// preserving the alpha channel identically. Returns `true` if converted.
+pub fn apply_icc_to_srgb(rgba: &mut RgbaImage, icc: &[u8]) -> bool {
+    if icc.is_empty() {
+        return false;
+    }
+    let Ok(src_profile) = ColorProfile::new_from_slice(icc) else {
+        return false;
+    };
+    if src_profile.color_space != DataColorSpace::Rgb {
+        return false;
+    }
+    let dst_profile = ColorProfile::new_srgb();
+    let Ok(transform) = src_profile.create_transform_8bit(
+        Layout::Rgba,
+        &dst_profile,
+        Layout::Rgba,
+        TransformOptions::default(),
+    ) else {
+        return false;
+    };
+    let src_bytes = rgba.as_raw();
+    let mut dst_bytes = vec![0u8; src_bytes.len()];
+    if transform.transform(src_bytes, &mut dst_bytes).is_err() {
+        return false;
+    }
+    // Preserve exact alpha values from the decoded image.
+    let (src_px, _) = src_bytes.as_chunks::<4>();
+    let (dst_px, _) = dst_bytes.as_chunks_mut::<4>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        d[3] = s[3];
+    }
+    rgba.as_mut().copy_from_slice(&dst_bytes);
+    true
+}
+
+/// Decodes a still image with the pure-Rust `image` crate, honouring EXIF
+/// orientation and embedded ICC profile. Returns `(image, icc_converted)`.
+pub fn decode_with_image_crate_info(path: &Path) -> Result<(DynamicImage, bool), String> {
     let reader = ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -129,9 +178,23 @@ pub fn decode_with_image_crate(path: &Path) -> Result<DynamicImage, String> {
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let icc = decoder.icc_profile().ok().flatten();
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     img.apply_orientation(orientation);
-    Ok(img)
+
+    if let Some(icc_bytes) = icc {
+        let mut rgba = img.to_rgba8();
+        let converted = apply_icc_to_srgb(&mut rgba, &icc_bytes);
+        return Ok((DynamicImage::ImageRgba8(rgba), converted));
+    }
+
+    Ok((img, false))
+}
+
+/// Decodes a still image with the pure-Rust `image` crate, honouring EXIF
+/// orientation and embedded ICC color profiles.
+pub fn decode_with_image_crate(path: &Path) -> Result<DynamicImage, String> {
+    decode_with_image_crate_info(path).map(|(img, _)| img)
 }
 
 /// Decodes the first frame of any file through the local `ffmpeg`
@@ -144,7 +207,7 @@ pub fn decode_with_ffmpeg(path: &Path, max_side: Option<u32>) -> Result<DynamicI
     cmd.arg("-i").arg(path).args(["-frames:v", "1", "-an", "-sn"]);
     if let Some(m) = max_side {
         cmd.arg("-vf").arg(format!(
-            "scale='min({m},iw)':'min({m},ih)':force_original_aspect_ratio=decrease"
+            "scale='min({m},iw)':'min({m},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
         ));
     }
     cmd.args(["-f", "image2pipe", "-vcodec", "png", "-"]);
@@ -157,14 +220,14 @@ pub fn decode_with_ffmpeg(path: &Path, max_side: Option<u32>) -> Result<DynamicI
 
 fn downscale_to(img: DynamicImage, max_side: u32) -> DynamicImage {
     if img.width().max(img.height()) > max_side {
-        img.resize(max_side, max_side, image::imageops::FilterType::Triangle)
+        img.resize(max_side, max_side, image::imageops::FilterType::Lanczos3)
     } else {
         img
     }
 }
 
-/// Fully decodes a file into CPU frames (still or animated), limiting the
-/// texture size to `max_side`.
+/// Fully decodes a file into CPU frames (still or animated), only downscaling
+/// if an axis exceeds `max_side` (the GPU's `GL_MAX_TEXTURE_SIZE`).
 pub fn decode_file(path: &Path, max_side: u32) -> Result<DecodedImage, String> {
     let ext = path
         .extension()
@@ -185,17 +248,18 @@ pub fn decode_file(path: &Path, max_side: u32) -> Result<DecodedImage, String> {
                 frames,
                 original_size,
                 via_ffmpeg: false,
+                icc_converted: false,
             });
         }
     }
 
-    let (img, via_ffmpeg) = if FFMPEG_ONLY_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        (decode_with_ffmpeg(path, None)?, true)
+    let (img, via_ffmpeg, icc_converted) = if FFMPEG_ONLY_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        (decode_with_ffmpeg(path, None)?, true, false)
     } else {
-        match decode_with_image_crate(path) {
-            Ok(img) => (img, false),
+        match decode_with_image_crate_info(path) {
+            Ok((img, icc)) => (img, false, icc),
             Err(e) => match decode_with_ffmpeg(path, None) {
-                Ok(img) => (img, true),
+                Ok(img) => (img, true, false),
                 Err(_) => return Err(e),
             },
         }
@@ -209,35 +273,40 @@ pub fn decode_file(path: &Path, max_side: u32) -> Result<DecodedImage, String> {
         }],
         original_size,
         via_ffmpeg,
+        icc_converted,
     })
 }
 
-/// Converts an RGBA buffer into an egui image.
+/// Converts an RGBA buffer into an `egui::ColorImage` (used for thumbnails / fallback).
 pub fn to_color_image(img: &RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
-fn upload(ctx: &egui::Context, path: &Path, decoded: DecodedImage) -> LoadedImage {
-    let opts = TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-    let name = path.to_string_lossy();
-    let mut textures = Vec::with_capacity(decoded.frames.len());
+fn into_loaded(decoded: DecodedImage) -> LoadedImage {
+    let mut frames = Vec::with_capacity(decoded.frames.len());
+    let mut frame_ids = Vec::with_capacity(decoded.frames.len());
     let mut delays = Vec::with_capacity(decoded.frames.len());
     let mut bytes = 0usize;
-    let mut texture_size = [0, 0];
-    for (i, f) in decoded.frames.iter().enumerate() {
-        texture_size = [f.image.width() as usize, f.image.height() as usize];
-        bytes += texture_size[0] * texture_size[1] * 4;
-        textures.push(ctx.load_texture(format!("{name}#{i}"), to_color_image(&f.image), opts));
+    let mut size = [0u32, 0u32];
+
+    for f in decoded.frames {
+        size = [f.image.width(), f.image.height()];
+        bytes += (size[0] as usize) * (size[1] as usize) * 4;
+        frames.push(Arc::new(f.image));
+        frame_ids.push(next_frame_id());
         delays.push(f.delay);
     }
+
     LoadedImage {
         total_duration: delays.iter().sum(),
-        textures,
+        frames,
+        frame_ids,
         delays,
-        texture_size,
+        size,
         original_size: decoded.original_size,
         bytes,
         via_ffmpeg: decoded.via_ffmpeg,
+        icc_converted: decoded.icc_converted,
     }
 }
 
@@ -277,12 +346,11 @@ impl ImageLoader {
                 .name(format!("lumen-img-{i}"))
                 .spawn(move || {
                     while let Ok(req) = req_rx.recv() {
-                        // Stale request (user already navigated elsewhere): skip.
                         if req.generation != generation.load(Ordering::SeqCst) {
                             continue;
                         }
                         let res = match decode_file(&req.path, max_side) {
-                            Ok(d) => LoadResult::Ok(req.path.clone(), upload(&ctx, &req.path, d)),
+                            Ok(d) => LoadResult::Ok(req.path.clone(), into_loaded(d)),
                             Err(e) => LoadResult::Err(req.path, e),
                         };
                         if res_tx.send(res).is_err() {
@@ -408,5 +476,24 @@ impl ImageLoader {
 
     pub fn cached_bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn icc_transform_preserves_alpha_and_handles_invalid() {
+        let mut img = RgbaImage::from_pixel(4, 4, Rgba([200, 50, 30, 123]));
+        assert!(!apply_icc_to_srgb(&mut img, b"not an icc profile"));
+        assert_eq!(img.get_pixel(0, 0).0, [200, 50, 30, 123]);
+
+        let p3 = ColorProfile::new_display_p3();
+        if let Ok(icc_bytes) = p3.encode() {
+            assert!(apply_icc_to_srgb(&mut img, &icc_bytes));
+            assert_eq!(img.get_pixel(0, 0).0[3], 123);
+        }
     }
 }

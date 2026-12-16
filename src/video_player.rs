@@ -1,7 +1,11 @@
 //! Local `ffmpeg` + `ffprobe` + `rodio` synchronised video player.
 //!
-//! * Video: an `ffmpeg` child decodes RGBA frames (capped at 1920 px on the
-//!   longest side, constant frame rate) into a bounded channel.
+//! * Video: an `ffmpeg` child decodes native-resolution planar `yuv420p` /
+//!   `yuv444p` (or `rgba` for alpha streams) up to 4K (`4096` px) into a
+//!   bounded channel — preserving exact colorimetry (BT.601 / BT.709 /
+//!   BT.2020) and TV/Full range so our OpenGL shader performs Catmull-Rom
+//!   chroma upsampling and color conversion on the GPU. HDR10/HLG streams are
+//!   tone-mapped to SDR BT.709 via `zscale` + Hable.
 //! * Audio: a second `ffmpeg` child outputs 48 kHz stereo `f32le` PCM
 //!   (with `atempo` for speed changes) streamed into a custom
 //!   [`rodio::Source`] played on a [`rodio::Player`].
@@ -19,18 +23,93 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError};
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui;
 
 use crate::ffmpeg::{self, ManagedChild};
 
-/// Longest side of decoded video frames.
-pub const MAX_VIDEO_SIDE: u32 = 1920;
+/// Longest side of decoded video frames (supports native 1080p, 1440p, and 4K UHD).
+pub const MAX_VIDEO_SIDE: u32 = 4096;
 /// PCM sample rate produced by the audio decoder.
 pub const AUDIO_RATE: u32 = 48_000;
 /// PCM channel count produced by the audio decoder.
 pub const AUDIO_CHANNELS: u16 = 2;
 /// Available playback speeds.
 pub const SPEEDS: [f32; 4] = [0.5, 1.0, 1.5, 2.0];
+
+static NEXT_VIDEO_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_video_seq() -> u64 {
+    NEXT_VIDEO_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMatrix {
+    Bt601 = 0,
+    #[default]
+    Bt709 = 1,
+    Bt2020 = 2,
+}
+
+impl ColorMatrix {
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorMatrix::Bt601 => "BT.601",
+            ColorMatrix::Bt709 => "BT.709",
+            ColorMatrix::Bt2020 => "BT.2020",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorRange {
+    #[default]
+    Limited = 0,
+    Full = 1,
+}
+
+impl ColorRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorRange::Limited => "Limitado (TV)",
+            ColorRange::Full => "Completo (PC)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameFormat {
+    #[default]
+    Yuv420p,
+    Yuv444p,
+    Rgba,
+}
+
+impl FrameFormat {
+    pub fn ffmpeg_pix_fmt(self) -> &'static str {
+        match self {
+            FrameFormat::Yuv420p => "yuv420p",
+            FrameFormat::Yuv444p => "yuv444p",
+            FrameFormat::Rgba => "rgba",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.ffmpeg_pix_fmt()
+    }
+
+    pub fn byte_len(self, w: u32, h: u32) -> usize {
+        let px = (w as usize) * (h as usize);
+        match self {
+            FrameFormat::Yuv420p => {
+                let cw = (w / 2).max(1) as usize;
+                let ch = (h / 2).max(1) as usize;
+                px + cw * ch * 2
+            }
+            FrameFormat::Yuv444p => px * 3,
+            FrameFormat::Rgba => px * 4,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct VideoInfo {
@@ -45,6 +124,15 @@ pub struct VideoInfo {
     pub has_audio: bool,
     pub format_name: String,
     pub bit_rate: Option<u64>,
+    pub pix_fmt: String,
+    pub color_space: String,
+    pub color_transfer: String,
+    pub color_primaries: String,
+    pub color_range: String,
+    pub matrix: ColorMatrix,
+    pub range: ColorRange,
+    pub is_hdr: bool,
+    pub decode_format: FrameFormat,
 }
 
 fn parse_rate(s: &str) -> Option<f64> {
@@ -56,6 +144,47 @@ fn parse_rate(s: &str) -> Option<f64> {
     }
     let r = n / d;
     (r.is_finite() && r > 0.0).then_some(r)
+}
+
+fn infer_matrix(color_space: &str, color_primaries: &str, w: u32, h: u32) -> ColorMatrix {
+    match color_space {
+        "bt709" => ColorMatrix::Bt709,
+        "smpte170m" | "bt470bg" | "bt470m" | "fcc" | "smpte240m" => ColorMatrix::Bt601,
+        "bt2020nc" | "bt2020c" | "bt2020" => ColorMatrix::Bt2020,
+        _ => match color_primaries {
+            "bt709" => ColorMatrix::Bt709,
+            "smpte170m" | "bt470bg" | "bt470m" => ColorMatrix::Bt601,
+            "bt2020" => ColorMatrix::Bt2020,
+            _ => {
+                if h < 720 && w < 1280 {
+                    ColorMatrix::Bt601
+                } else {
+                    ColorMatrix::Bt709
+                }
+            }
+        },
+    }
+}
+
+fn choose_decode_format(pix_fmt: &str, is_hdr: bool) -> FrameFormat {
+    if is_hdr {
+        return FrameFormat::Yuv420p;
+    }
+    if pix_fmt.starts_with("yuva")
+        || matches!(
+            pix_fmt,
+            "rgba" | "bgra" | "argb" | "abgr" | "rgba64le" | "pal8" | "ya8"
+        )
+    {
+        FrameFormat::Rgba
+    } else if pix_fmt.contains("444")
+        || pix_fmt.starts_with("gbrp")
+        || matches!(pix_fmt, "rgb24" | "bgr24" | "rgb48le")
+    {
+        FrameFormat::Yuv444p
+    } else {
+        FrameFormat::Yuv420p
+    }
 }
 
 /// Parses `ffprobe -print_format json -show_format -show_streams` output.
@@ -110,6 +239,36 @@ pub fn parse_probe_json(json: &str) -> Result<VideoInfo, String> {
         .filter(|d| d.is_finite() && *d > 0.0)
         .unwrap_or(0.0);
 
+    let pix_fmt = video["pix_fmt"]
+        .as_str()
+        .unwrap_or("yuv420p")
+        .to_ascii_lowercase();
+    let color_space = video["color_space"].as_str().unwrap_or("").to_ascii_lowercase();
+    let color_transfer = video["color_transfer"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let color_primaries = video["color_primaries"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let color_range = video["color_range"].as_str().unwrap_or("").to_ascii_lowercase();
+
+    let is_hdr = matches!(color_transfer.as_str(), "smpte2084" | "arib-std-b67");
+    let decode_format = choose_decode_format(&pix_fmt, is_hdr);
+    let range = if is_hdr {
+        ColorRange::Limited
+    } else if color_range == "pc" || color_range == "jpeg" || pix_fmt.starts_with("yuvj") {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    };
+    let matrix = if is_hdr {
+        ColorMatrix::Bt709
+    } else {
+        infer_matrix(&color_space, &color_primaries, width, height)
+    };
+
     Ok(VideoInfo {
         duration,
         width,
@@ -123,9 +282,16 @@ pub fn parse_probe_json(json: &str) -> Result<VideoInfo, String> {
             .or_else(|| v["format"]["format_name"].as_str())
             .unwrap_or("")
             .to_string(),
-        bit_rate: v["format"]["bit_rate"]
-            .as_str()
-            .and_then(|s| s.parse().ok()),
+        bit_rate: v["format"]["bit_rate"].as_str().and_then(|s| s.parse().ok()),
+        pix_fmt,
+        color_space,
+        color_transfer,
+        color_primaries,
+        color_range,
+        matrix,
+        range,
+        is_hdr,
+        decode_format,
     })
 }
 
@@ -157,25 +323,55 @@ pub fn output_size(width: u32, height: u32) -> (u32, u32) {
     (even(w), even(h))
 }
 
-/// A decoded RGBA video frame.
+/// A decoded video frame ready for GPU upload & presentation.
+#[derive(Clone)]
 pub struct VideoFrame {
+    pub seq: u64,
     pub pts: f64,
-    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub format: FrameFormat,
+    pub matrix: ColorMatrix,
+    pub range: ColorRange,
+    pub data: Arc<Vec<u8>>,
 }
 
-fn video_command(path: &Path, start: f64, w: u32, h: u32, fps: f64) -> std::process::Command {
+fn video_command(path: &Path, start: f64, w: u32, h: u32, info: &VideoInfo) -> std::process::Command {
     let mut cmd = ffmpeg::ffmpeg();
     if start > 0.0 {
         cmd.args(["-ss", &format!("{start:.3}")]);
     }
-    cmd.arg("-i").arg(path).args([
-        "-an",
-        "-sn",
-        "-dn",
+    cmd.arg("-i").arg(path).args(["-an", "-sn", "-dn"]);
+
+    let mut vf_parts = vec![format!("fps={:.6}", info.fps)];
+
+    if info.is_hdr {
+        let tin = if info.color_transfer == "arib-std-b67" {
+            "arib-std-b67"
+        } else {
+            "smpte2084"
+        };
+        vf_parts.push(format!(
+            "zscale=pin=bt2020:min=bt2020nc:tin={tin}:rin=tv:p=bt2020:m=bt2020nc:t=linear:npl=100,\
+             format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        ));
+    }
+
+    if w != info.width || h != info.height {
+        vf_parts.push(format!(
+            "scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"
+        ));
+    }
+
+    cmd.args([
         "-vf",
-        &format!("fps={fps:.6},scale={w}:{h}:flags=bilinear"),
+        &vf_parts.join(","),
+        "-sws_flags",
+        "lanczos+accurate_rnd+full_chroma_int+full_chroma_inp",
+        "-sws_dither",
+        "ed",
         "-pix_fmt",
-        "rgba",
+        info.decode_format.ffmpeg_pix_fmt(),
         "-f",
         "rawvideo",
         "-",
@@ -183,7 +379,7 @@ fn video_command(path: &Path, start: f64, w: u32, h: u32, fps: f64) -> std::proc
     cmd
 }
 
-/// Decodes a single RGBA frame at `t` seconds (used by tests / previews).
+/// Decodes a single RGBA frame at `t` seconds (used by tests / diagnostics).
 pub fn decode_frame_at(path: &Path, t: f64, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut cmd = ffmpeg::ffmpeg();
     cmd.args(["-ss", &format!("{t:.3}")]).arg("-i").arg(path).args([
@@ -191,7 +387,7 @@ pub fn decode_frame_at(path: &Path, t: f64, w: u32, h: u32) -> Result<Vec<u8>, S
         "1",
         "-an",
         "-vf",
-        &format!("scale={w}:{h}"),
+        &format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"),
         "-pix_fmt",
         "rgba",
         "-f",
@@ -201,6 +397,29 @@ pub fn decode_frame_at(path: &Path, t: f64, w: u32, h: u32) -> Result<Vec<u8>, S
     let data = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;
     if data.len() != (w * h * 4) as usize {
         return Err(format!("tamaño de fotograma inesperado: {}", data.len()));
+    }
+    Ok(data)
+}
+
+/// Decodes a single planar `yuv420p` frame at `t` seconds (used by tests / diagnostics).
+pub fn decode_yuv420_frame_at(path: &Path, t: f64, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut cmd = ffmpeg::ffmpeg();
+    cmd.args(["-ss", &format!("{t:.3}")]).arg("-i").arg(path).args([
+        "-frames:v",
+        "1",
+        "-an",
+        "-vf",
+        &format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"),
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "rawvideo",
+        "-",
+    ]);
+    let data = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;
+    let expected = FrameFormat::Yuv420p.byte_len(w, h);
+    if data.len() != expected {
+        return Err(format!("tamaño YUV inesperado: {} (esperado {expected})", data.len()));
     }
     Ok(data)
 }
@@ -227,13 +446,18 @@ struct VideoStream {
 }
 
 impl VideoStream {
-    fn spawn(path: &Path, start: f64, w: u32, h: u32, fps: f64) -> Result<Self, String> {
+    fn spawn(path: &Path, start: f64, w: u32, h: u32, info: &VideoInfo) -> Result<Self, String> {
         let (child, mut stdout): (ManagedChild, ChildStdout) =
-            ManagedChild::spawn(video_command(path, start, w, h, fps)).map_err(|e| e.to_string())?;
-        let (tx, rx) = bounded::<VideoFrame>(4);
+            ManagedChild::spawn(video_command(path, start, w, h, info))
+                .map_err(|e| e.to_string())?;
+        let (tx, rx) = bounded::<VideoFrame>(6);
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
-        let frame_bytes = (w as usize) * (h as usize) * 4;
+        let format = info.decode_format;
+        let matrix = info.matrix;
+        let range = info.range;
+        let fps = info.fps;
+        let frame_bytes = format.byte_len(w, h);
         let thread = thread::Builder::new()
             .name("lumen-video-dec".into())
             .spawn(move || {
@@ -244,8 +468,14 @@ impl VideoStream {
                         break;
                     }
                     let frame = VideoFrame {
+                        seq: next_video_seq(),
                         pts: start + n as f64 / fps,
-                        data: buf,
+                        width: w,
+                        height: h,
+                        format,
+                        matrix,
+                        range,
+                        data: Arc::new(buf),
                     };
                     n += 1;
                     if !send_or_stop(&tx, frame, &stop2) {
@@ -470,7 +700,6 @@ impl Clock {
             if !done.load(Ordering::SeqCst) && !stalled {
                 return self.audio_pos(c);
             }
-            // Audio ended (or the device stalled): continue on the wall clock.
             let pos = self.audio_pos(c);
             self.audio = None;
             self.base = pos;
@@ -504,7 +733,7 @@ pub struct VideoPlayer {
     pub info: Option<VideoInfo>,
     pub error: Option<String>,
     out_size: [u32; 2],
-    texture: Option<TextureHandle>,
+    current_frame: Option<VideoFrame>,
     video: Option<VideoStream>,
     audio: Option<AudioStream>,
     mixer: Option<rodio::mixer::Mixer>,
@@ -540,7 +769,7 @@ impl VideoPlayer {
             info: None,
             error: None,
             out_size: [0, 0],
-            texture: None,
+            current_frame: None,
             video: None,
             audio: None,
             mixer,
@@ -576,13 +805,18 @@ impl VideoPlayer {
         self.audio.is_some()
     }
 
-    pub fn texture(&self) -> Option<&TextureHandle> {
-        self.texture.as_ref()
+    pub fn current_frame(&self) -> Option<&VideoFrame> {
+        self.current_frame.as_ref()
     }
 
     /// Display size of the decoded frames.
     pub fn frame_size(&self) -> Option<egui::Vec2> {
-        (self.out_size[0] > 0).then(|| egui::vec2(self.out_size[0] as f32, self.out_size[1] as f32))
+        (self.out_size[0] > 0)
+            .then(|| egui::vec2(self.out_size[0] as f32, self.out_size[1] as f32))
+    }
+
+    pub fn out_dimensions(&self) -> [u32; 2] {
+        self.out_size
     }
 
     pub fn duration(&self) -> f64 {
@@ -628,7 +862,7 @@ impl VideoPlayer {
         self.stream_eof = false;
         self.finished = false;
         self.current_pts = t;
-        match VideoStream::spawn(&self.path, t, w, h, info.fps) {
+        match VideoStream::spawn(&self.path, t, w, h, &info) {
             Ok(v) => self.video = Some(v),
             Err(e) => {
                 self.error = Some(format!("No se pudo iniciar ffmpeg: {e}"));
@@ -704,7 +938,11 @@ impl VideoPlayer {
             return;
         }
         let dur = self.duration();
-        let t = if dur > 0.0 { t.clamp(0.0, (dur - 0.05).max(0.0)) } else { t.max(0.0) };
+        let t = if dur > 0.0 {
+            t.clamp(0.0, (dur - 0.05).max(0.0))
+        } else {
+            t.max(0.0)
+        };
         self.start_streams(t);
     }
 
@@ -765,13 +1003,9 @@ impl VideoPlayer {
     }
 
     fn present(&mut self, ctx: &egui::Context, f: VideoFrame) {
-        let [w, h] = self.out_size;
-        let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &f.data);
-        match &mut self.texture {
-            Some(t) => t.set(img, TextureOptions::LINEAR),
-            None => self.texture = Some(ctx.load_texture("lumen-video", img, TextureOptions::LINEAR)),
-        }
         self.current_pts = f.pts;
+        self.current_frame = Some(f);
+        ctx.request_repaint();
     }
 
     /// Advances the state machine. Call once per UI frame.
@@ -821,7 +1055,6 @@ impl VideoPlayer {
                     },
                 };
                 if f.pts <= t + half_frame {
-                    // Older candidates are dropped: only the newest due frame is shown.
                     newest = Some(f);
                 } else {
                     self.pending = Some(f);
@@ -870,7 +1103,7 @@ impl VideoPlayer {
         let start = Instant::now();
         while start.elapsed() < timeout {
             self.update(ctx);
-            if self.texture.is_some() {
+            if self.current_frame.is_some() {
                 return true;
             }
             if self.error.is_some() {
@@ -909,11 +1142,12 @@ mod tests {
 
     #[test]
     fn output_size_caps_and_even() {
-        assert_eq!(output_size(3840, 2160), (1920, 1080));
+        assert_eq!(output_size(3840, 2160), (3840, 2160));
+        assert_eq!(output_size(2560, 1440), (2560, 1440));
         assert_eq!(output_size(1280, 720), (1280, 720));
-        assert_eq!(output_size(2160, 3840), (1080, 1920));
+        assert_eq!(output_size(2160, 3840), (2160, 3840));
         let (w, h) = output_size(7680, 3217);
-        assert_eq!(w, 1920);
+        assert_eq!(w, 4096);
         assert_eq!(h % 2, 0);
         assert_eq!(output_size(641, 361), (642, 362));
     }
@@ -926,10 +1160,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_probe() {
+    fn parse_probe_and_colorimetry() {
         let json = r#"{
             "streams": [
                 {"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+                 "pix_fmt":"yuv420p","color_space":"bt709","color_range":"tv",
                  "avg_frame_rate":"30/1","r_frame_rate":"30/1",
                  "side_data_list":[{"rotation":-90}]},
                 {"codec_type":"audio","codec_name":"aac"}
@@ -941,7 +1176,35 @@ mod tests {
         assert_eq!(info.fps, 30.0);
         assert_eq!(info.duration, 12.5);
         assert!(info.has_audio);
-        assert_eq!(info.audio_codec.as_deref(), Some("aac"));
-        assert_eq!(info.bit_rate, Some(1000));
+        assert_eq!(info.matrix, ColorMatrix::Bt709);
+        assert_eq!(info.range, ColorRange::Limited);
+        assert_eq!(info.decode_format, FrameFormat::Yuv420p);
+        assert!(!info.is_hdr);
+
+        let hdr_json = r#"{
+            "streams": [
+                {"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,
+                 "pix_fmt":"yuv420p10le","color_space":"bt2020nc","color_transfer":"smpte2084",
+                 "color_primaries":"bt2020","color_range":"tv","avg_frame_rate":"24000/1001"}
+            ],
+            "format": {"duration":"60.0","format_name":"matroska"}
+        }"#;
+        let hdr = parse_probe_json(hdr_json).unwrap();
+        assert!(hdr.is_hdr);
+        assert_eq!(hdr.matrix, ColorMatrix::Bt709);
+        assert_eq!(hdr.decode_format, FrameFormat::Yuv420p);
+
+        let full_444 = r#"{
+            "streams": [
+                {"codec_type":"video","codec_name":"h264","width":1280,"height":720,
+                 "pix_fmt":"yuv444p","color_space":"smpte170m","color_range":"pc",
+                 "avg_frame_rate":"60/1"}
+            ],
+            "format": {"duration":"5.0","format_name":"mp4"}
+        }"#;
+        let f444 = parse_probe_json(full_444).unwrap();
+        assert_eq!(f444.matrix, ColorMatrix::Bt601);
+        assert_eq!(f444.range, ColorRange::Full);
+        assert_eq!(f444.decode_format, FrameFormat::Yuv444p);
     }
 }

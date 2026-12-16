@@ -1,6 +1,9 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static FFMPEG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, ImageBuffer, Rgba, RgbaImage};
@@ -106,10 +109,10 @@ fn decode_images_gif_thumbnails_and_exif() {
     let dec_gif = image_loader::decode_file(&gif, 4096).expect("decode gif");
     assert_eq!(dec_gif.frames.len(), 3);
 
-    let thumb = thumbnails::make_image_thumbnail(&png, 200).expect("thumb");
-    assert!(thumb.width() <= 200 && thumb.height() <= 200);
-    assert_eq!(thumb.width(), 200);
-    assert_eq!(thumb.height(), 100);
+    let thumb = thumbnails::make_image_thumbnail(&png, 320).expect("thumb");
+    assert!(thumb.width() <= 320 && thumb.height() <= 320);
+    assert_eq!(thumb.width(), 320);
+    assert_eq!(thumb.height(), 160);
 
     // Plain synthetic PNG should gracefully return no EXIF fields.
     assert!(exif_info::read_exif(&png).is_empty());
@@ -117,6 +120,7 @@ fn decode_images_gif_thumbnails_and_exif() {
 
 #[test]
 fn video_probe_decode_and_thumbnail_via_ffmpeg() {
+    let _guard = FFMPEG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !ffmpeg::available() {
         return;
     }
@@ -156,8 +160,59 @@ fn video_probe_decode_and_thumbnail_via_ffmpeg() {
     let frame = video_player::decode_frame_at(&mp4, 0.5, ow, oh).expect("decode frame");
     assert_eq!(frame.len(), (ow * oh * 4) as usize);
 
-    let thumb = thumbnails::make_video_thumbnail(&mp4, 200).expect("video thumb");
-    assert!(thumb.width() <= 200 && thumb.height() <= 200);
+    let thumb = thumbnails::make_video_thumbnail(&mp4, 320).expect("video thumb");
+    assert!(thumb.width() <= 320 && thumb.height() <= 320);
+
+    assert_eq!(ffmpeg::live_children(), 0);
+}
+
+#[test]
+fn video_1440p_preserves_native_resolution_and_bt709_yuv() {
+    let _guard = FFMPEG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !ffmpeg::available() {
+        return;
+    }
+    let tmp = TempDir::new("lumen_vid_1440p");
+    let mp4 = tmp.path().join("qhd.mp4");
+
+    let mut cmd = ffmpeg::ffmpeg();
+    cmd.args([
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=2560x1440:rate=30:duration=1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+    ])
+    .arg(&mp4);
+
+    let status = cmd.status().expect("spawn ffmpeg 1440p");
+    assert!(status.success(), "1440p sample generation failed");
+
+    let info = video_player::probe(&mp4).expect("probe 1440p");
+    assert_eq!((info.width, info.height), (2560, 1440));
+    assert_eq!(info.matrix, video_player::ColorMatrix::Bt709);
+    assert_eq!(info.range, video_player::ColorRange::Limited);
+    assert_eq!(info.decode_format, video_player::FrameFormat::Yuv420p);
+
+    let (ow, oh) = video_player::output_size(info.width, info.height);
+    assert_eq!((ow, oh), (2560, 1440));
+
+    let yuv = video_player::decode_yuv420_frame_at(&mp4, 0.2, ow, oh).expect("decode yuv");
+    assert_eq!(yuv.len(), 2560 * 1440 * 3 / 2);
 
     assert_eq!(ffmpeg::live_children(), 0);
 }

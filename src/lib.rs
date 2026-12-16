@@ -3,6 +3,7 @@
 pub mod app;
 pub mod exif_info;
 pub mod ffmpeg;
+pub mod gl_renderer;
 pub mod image_loader;
 pub mod media;
 pub mod theme;

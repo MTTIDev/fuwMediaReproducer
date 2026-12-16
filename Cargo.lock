@@ -1166,6 +1166,7 @@ dependencies = [
  "eframe",
  "image",
  "kamadak-exif",
+ "moxcms",
  "rfd",
  "rodio",
  "serde_json",

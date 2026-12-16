@@ -2,28 +2,32 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use crossbeam_channel::Receiver;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key,
-    Order, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+    Order, PointerButton, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureOptions,
+    Vec2,
 };
+use image::RgbaImage;
 
 use crate::exif_info;
 use crate::ffmpeg;
-use crate::image_loader::ImageLoader;
+use crate::gl_renderer::{FilterMode, MediaGlRenderer};
+use crate::image_loader::{to_color_image, ImageLoader};
 use crate::media::{
     filter_indices, format_size, format_time, sort_items, spawn_scan, Filter, MediaItem,
     MediaKind, ScanResult, SortKey, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use crate::theme;
 use crate::thumbnails::ThumbnailManager;
-use crate::video_player::{VideoPlayer, SPEEDS};
+use crate::video_player::{FrameFormat, VideoFrame, VideoPlayer, SPEEDS};
 use crate::viewport::{Viewport, ZoomMode};
 
-const MAX_IMAGE_TEXTURE_SIDE: u32 = 8192;
+const DEFAULT_MAX_IMAGE_SIDE: u32 = 8192;
 const SLIDESHOW_INTERVALS: [u64; 4] = [2, 3, 5, 10];
 const FILMSTRIP_HEIGHT: f32 = 104.0;
 const FILMSTRIP_SLOT_W: f32 = 88.0;
@@ -60,9 +64,12 @@ pub struct LumenApp {
     scanning: bool,
     pending_select_path: Option<PathBuf>,
 
-    // Media loaders & caches
+    // Media loaders, caches & GPU renderer
     image_loader: ImageLoader,
     thumbnails: ThumbnailManager,
+    gl_renderer: Option<Arc<Mutex<MediaGlRenderer>>>,
+    fallback_tex: Option<(u64, egui::TextureHandle)>,
+    filter_mode: FilterMode,
     anim_started: Instant,
     exif_cache: Option<(PathBuf, Vec<(String, String)>)>,
 
@@ -108,7 +115,17 @@ impl LumenApp {
         }
 
         let ctx = &cc.egui_ctx;
-        let image_loader = ImageLoader::new(ctx, 4, MAX_IMAGE_TEXTURE_SIDE);
+        let gl_renderer = cc
+            .gl
+            .as_ref()
+            .and_then(|gl| MediaGlRenderer::new(gl).ok())
+            .map(|r| Arc::new(Mutex::new(r)));
+        let max_image_side = gl_renderer
+            .as_ref()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).max_texture_side())
+            .unwrap_or(DEFAULT_MAX_IMAGE_SIDE);
+
+        let image_loader = ImageLoader::new(ctx, 4, max_image_side);
         let thumbnails = ThumbnailManager::new(ctx, ffmpeg::available());
 
         let mut app = Self {
@@ -138,6 +155,9 @@ impl LumenApp {
 
             image_loader,
             thumbnails,
+            gl_renderer,
+            fallback_tex: None,
+            filter_mode: FilterMode::SharpLanczos,
             anim_started: Instant::now(),
             exif_cache: None,
 
@@ -498,7 +518,7 @@ impl LumenApp {
             MediaKind::Image => self
                 .image_loader
                 .get(&item.path)
-                .map(|img| vec2(img.texture_size[0] as f32, img.texture_size[1] as f32)),
+                .map(|img| vec2(img.size[0] as f32, img.size[1] as f32)),
             MediaKind::Video => self
                 .video_player
                 .as_ref()
@@ -510,20 +530,27 @@ impl LumenApp {
         self.current_item().map(|i| i.is_video()).unwrap_or(false)
     }
 
-    fn zoom_step(&mut self, factor: f32) {
+    fn zoom_step(&mut self, factor: f32, ppp: f32) {
         let Some(content) = self.current_content_size() else {
             return;
         };
         let allow = self.current_allow_upscale();
-        let cur = self.viewport.scale(content, self.last_canvas_size, allow);
+        let cur = self
+            .viewport
+            .physical_scale(content, self.last_canvas_size, allow, ppp);
         self.viewport
-            .set_zoom(cur * factor, content, self.last_canvas_size, allow);
+            .set_physical_zoom(cur * factor, content, self.last_canvas_size, allow, ppp);
     }
 
-    fn set_actual_size(&mut self) {
+    fn set_actual_size(&mut self, ppp: f32) {
         if let Some(content) = self.current_content_size() {
-            self.viewport
-                .set_zoom(1.0, content, self.last_canvas_size, self.current_allow_upscale());
+            self.viewport.set_physical_zoom(
+                1.0,
+                content,
+                self.last_canvas_size,
+                self.current_allow_upscale(),
+                ppp,
+            );
         }
     }
 
@@ -603,6 +630,7 @@ impl LumenApp {
             help,
             step_back,
             step_fwd,
+            toggle_filter,
         ) = ctx.input(|i| {
             let shift = i.modifiers.shift;
             (
@@ -628,6 +656,7 @@ impl LumenApp {
                 i.key_pressed(Key::Questionmark) || i.key_pressed(Key::H),
                 i.key_pressed(Key::Comma),
                 i.key_pressed(Key::Period),
+                i.key_pressed(Key::N),
             )
         });
 
@@ -661,6 +690,7 @@ impl LumenApp {
         }
 
         if self.view_mode == ViewMode::Viewer {
+            let ppp = ctx.pixels_per_point();
             if prev {
                 self.step_prev(ctx);
             } else if next {
@@ -679,16 +709,23 @@ impl LumenApp {
                 }
             }
             if zoom_in {
-                self.zoom_step(1.25);
+                self.zoom_step(1.25, ppp);
             }
             if zoom_out {
-                self.zoom_step(0.8);
+                self.zoom_step(0.8, ppp);
             }
             if fit {
                 self.viewport.reset();
             }
             if one_to_one {
-                self.set_actual_size();
+                self.set_actual_size(ppp);
+            }
+            if toggle_filter {
+                self.filter_mode = match self.filter_mode {
+                    FilterMode::SharpLanczos => FilterMode::PixelNearest,
+                    FilterMode::PixelNearest => FilterMode::SharpLanczos,
+                };
+                self.show_toast(format!("Filtro: {}", self.filter_mode.description()));
             }
             if rot_cw {
                 self.viewport.rotate_cw();
@@ -862,6 +899,7 @@ impl LumenApp {
                     }
 
                     if self.view_mode == ViewMode::Viewer && total > 0 {
+                        let ppp = ctx.pixels_per_point();
                         ui.separator();
                         if ui.button("↺").on_hover_text("Rotar 90° izq (Shift+R)").clicked() {
                             self.viewport.rotate_ccw();
@@ -870,11 +908,22 @@ impl LumenApp {
                             self.viewport.rotate_cw();
                         }
                         if ui.button("−").on_hover_text("Alejar (-)").clicked() {
-                            self.zoom_step(0.8);
+                            self.zoom_step(0.8, ppp);
                         }
                         let zoom_label = match (self.viewport.mode, self.current_content_size()) {
                             (ZoomMode::Fit, _) => "Ajustar".to_string(),
-                            (ZoomMode::Custom(s), _) => format!("{}%", (s * 100.0).round() as i32),
+                            (ZoomMode::Custom(_), Some(c)) => {
+                                let ps = self.viewport.physical_scale(
+                                    c,
+                                    self.last_canvas_size,
+                                    self.current_allow_upscale(),
+                                    ppp,
+                                );
+                                format!("{}%", (ps * 100.0).round() as i32)
+                            }
+                            (ZoomMode::Custom(s), None) => {
+                                format!("{}%", (s * ppp * 100.0).round() as i32)
+                            }
                         };
                         if ui
                             .button(zoom_label)
@@ -884,10 +933,23 @@ impl LumenApp {
                             self.viewport.reset();
                         }
                         if ui.button("+").on_hover_text("Acercar (+)").clicked() {
-                            self.zoom_step(1.25);
+                            self.zoom_step(1.25, ppp);
                         }
-                        if ui.button("1:1").on_hover_text("Tamaño real (1)").clicked() {
-                            self.set_actual_size();
+                        if ui.button("1:1").on_hover_text("Píxeles exactos 1:1 (1)").clicked() {
+                            self.set_actual_size(ppp);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.filter_mode == FilterMode::SharpLanczos,
+                                self.filter_mode.label(),
+                            )
+                            .on_hover_text(format!("{} (N)", self.filter_mode.description()))
+                            .clicked()
+                        {
+                            self.filter_mode = match self.filter_mode {
+                                FilterMode::SharpLanczos => FilterMode::PixelNearest,
+                                FilterMode::PixelNearest => FilterMode::SharpLanczos,
+                            };
                         }
                     }
 
@@ -1117,13 +1179,23 @@ impl LumenApp {
                                 if let Some(img) = self.image_loader.get(&item.path) {
                                     let [w, h] = img.original_size;
                                     info_row(ui, "Resolución", &format!("{w} × {h} px"));
+                                    info_row(
+                                        ui,
+                                        "Color ICC",
+                                        if img.icc_converted {
+                                            "Convertido a sRGB"
+                                        } else {
+                                            "sRGB directo"
+                                        },
+                                    );
+                                    info_row(ui, "Escalado GPU", self.filter_mode.description());
                                     if img.is_animated() {
                                         info_row(
                                             ui,
                                             "Animación",
                                             &format!(
                                                 "{} fotogramas ({:.1} s)",
-                                                img.textures.len(),
+                                                img.frames.len(),
                                                 img.total_duration.as_secs_f64()
                                             ),
                                         );
@@ -1135,9 +1207,28 @@ impl LumenApp {
                             } else if let Some(vp) = &self.video_player {
                                 if let Some(vi) = &vp.info {
                                     info_row(ui, "Resolución", &format!("{} × {} px", vi.width, vi.height));
+                                    let [ow, oh] = vp.out_dimensions();
+                                    if ow > 0 && (ow != vi.width || oh != vi.height) {
+                                        info_row(ui, "Salida vídeo", &format!("{ow} × {oh} px"));
+                                    }
                                     info_row(ui, "Duración", &format_time(vi.duration));
                                     info_row(ui, "FPS", &format!("{:.2}", vi.fps));
                                     info_row(ui, "Códec vídeo", &vi.video_codec);
+                                    info_row(
+                                        ui,
+                                        "Píxel / Pipeline",
+                                        &format!("{} -> {}", vi.pix_fmt, vi.decode_format.label()),
+                                    );
+                                    let color_desc = if vi.is_hdr {
+                                        "HDR -> BT.709 (Hable)"
+                                    } else {
+                                        vi.matrix.label()
+                                    };
+                                    info_row(
+                                        ui,
+                                        "Colorimetría",
+                                        &format!("{color_desc} · {}", vi.range.label()),
+                                    );
                                     info_row(
                                         ui,
                                         "Audio",
@@ -1240,8 +1331,20 @@ impl LumenApp {
             arrow_size,
         );
 
-        // Determine active texture + content dimensions.
-        let mut active_tex: Option<(egui::TextureId, Vec2)> = None;
+        enum ActiveMedia {
+            Image {
+                frame_id: u64,
+                image: Arc<RgbaImage>,
+                size: Vec2,
+            },
+            Video {
+                frame: VideoFrame,
+                size: Vec2,
+            },
+        }
+
+        // Determine active media + content dimensions.
+        let mut active_media: Option<ActiveMedia> = None;
         let mut status_msg: Option<(String, bool)> = None;
 
         match item.kind {
@@ -1251,12 +1354,12 @@ impl LumenApp {
                     if loaded.is_animated() && wait < Duration::MAX {
                         ctx.request_repaint_after(wait.min(Duration::from_millis(50)));
                     }
-                    let tex = &loaded.textures[f_idx];
-                    let content = vec2(
-                        loaded.texture_size[0] as f32,
-                        loaded.texture_size[1] as f32,
-                    );
-                    active_tex = Some((tex.id(), content));
+                    let content = vec2(loaded.size[0] as f32, loaded.size[1] as f32);
+                    active_media = Some(ActiveMedia::Image {
+                        frame_id: loaded.frame_ids[f_idx],
+                        image: loaded.frames[f_idx].clone(),
+                        size: content,
+                    });
                 } else if let Some(err) = self.image_loader.error(&item.path) {
                     status_msg = Some((format!("No se pudo abrir la imagen:\n{err}"), true));
                 } else {
@@ -1266,8 +1369,11 @@ impl LumenApp {
             }
             MediaKind::Video => {
                 if let Some(vp) = &self.video_player {
-                    if let (Some(tex), Some(sz)) = (vp.texture(), vp.frame_size()) {
-                        active_tex = Some((tex.id(), sz));
+                    if let (Some(frame), Some(sz)) = (vp.current_frame(), vp.frame_size()) {
+                        active_media = Some(ActiveMedia::Video {
+                            frame: frame.clone(),
+                            size: sz,
+                        });
                     } else if let Some(err) = &vp.error {
                         status_msg = Some((format!("No se pudo reproducir el vídeo:\n{err}"), true));
                     } else {
@@ -1277,10 +1383,15 @@ impl LumenApp {
             }
         }
 
-        // Canvas Zoom, Pan & Double-Click interaction
+        // Canvas Zoom, Pan & Double-Click interaction (physical-pixel accurate)
+        let ppp = ctx.pixels_per_point();
         let allow_upscale = item.is_video();
-        if let Some((tex_id, content)) = active_tex {
-            self.viewport.clamp_pan(content, canvas_rect.size(), allow_upscale);
+        if let Some(media) = active_media {
+            let content = match &media {
+                ActiveMedia::Image { size, .. } | ActiveMedia::Video { size, .. } => *size,
+            };
+            self.viewport
+                .clamp_pan(content, canvas_rect.size(), allow_upscale, ppp);
 
             if canvas_resp.hovered() {
                 let (scroll_y, zoom_pinch, pointer_pos) = ctx.input(|i| {
@@ -1295,21 +1406,40 @@ impl LumenApp {
                     .unwrap_or(Vec2::ZERO);
 
                 if (zoom_pinch - 1.0).abs() > 0.001 {
-                    self.viewport
-                        .zoom_at(zoom_pinch, anchor, content, canvas_rect.size(), allow_upscale);
+                    self.viewport.zoom_at(
+                        zoom_pinch,
+                        anchor,
+                        content,
+                        canvas_rect.size(),
+                        allow_upscale,
+                        ppp,
+                    );
                 } else if scroll_y.abs() > 0.1 {
                     let factor = 1.0018_f32.powf(scroll_y).clamp(0.5, 2.0);
-                    self.viewport
-                        .zoom_at(factor, anchor, content, canvas_rect.size(), allow_upscale);
+                    self.viewport.zoom_at(
+                        factor,
+                        anchor,
+                        content,
+                        canvas_rect.size(),
+                        allow_upscale,
+                        ppp,
+                    );
                 }
             }
 
             if canvas_resp.dragged_by(PointerButton::Primary) {
-                self.viewport
-                    .pan_by(canvas_resp.drag_delta(), content, canvas_rect.size(), allow_upscale);
+                self.viewport.pan_by(
+                    canvas_resp.drag_delta(),
+                    content,
+                    canvas_rect.size(),
+                    allow_upscale,
+                    ppp,
+                );
                 ctx.set_cursor_icon(CursorIcon::Grabbing);
             } else if canvas_resp.hovered() && !self.viewport.is_fit() {
-                let disp = self.viewport.display_rect(content, canvas_rect, allow_upscale);
+                let disp =
+                    self.viewport
+                        .display_rect(content, canvas_rect, allow_upscale, ppp);
                 if disp.width() > canvas_rect.width() + 1.0
                     || disp.height() > canvas_rect.height() + 1.0
                 {
@@ -1323,18 +1453,93 @@ impl LumenApp {
                         .input(|i| i.pointer.hover_pos())
                         .map(|p| p - canvas_rect.center())
                         .unwrap_or(Vec2::ZERO);
-                    let cur = self.viewport.scale(content, canvas_rect.size(), allow_upscale);
-                    let target = (2.0 / cur).max(1.25);
-                    self.viewport
-                        .zoom_at(target, anchor, content, canvas_rect.size(), allow_upscale);
+                    let cur_phys = self.viewport.physical_scale(
+                        content,
+                        canvas_rect.size(),
+                        allow_upscale,
+                        ppp,
+                    );
+                    let target = (2.0 / cur_phys).max(1.25);
+                    self.viewport.zoom_at(
+                        target,
+                        anchor,
+                        content,
+                        canvas_rect.size(),
+                        allow_upscale,
+                        ppp,
+                    );
                 } else {
                     self.viewport.reset();
                 }
             }
 
-            let quad = self.viewport.quad(content, canvas_rect, allow_upscale);
-            let painter = ui.painter_at(canvas_rect);
-            theme::paint_rotated_texture(&painter, tex_id, quad, Color32::WHITE);
+            let quad = self
+                .viewport
+                .quad_snapped(content, canvas_rect, allow_upscale, ppp);
+            let phys_scale =
+                self.viewport
+                    .physical_scale(content, canvas_rect.size(), allow_upscale, ppp);
+
+            if let Some(renderer) = &self.gl_renderer {
+                let renderer = renderer.clone();
+                let filter = self.filter_mode;
+                let bg_linear = bg_canvas_linear();
+                let painter = ui.painter_at(canvas_rect);
+                let cb = egui::PaintCallback {
+                    rect: canvas_rect,
+                    callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
+                        let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
+                        match &media {
+                            ActiveMedia::Image {
+                                frame_id, image, ..
+                            } => {
+                                r.draw_image(
+                                    gl_painter.gl(),
+                                    &info,
+                                    quad,
+                                    phys_scale,
+                                    filter,
+                                    bg_linear,
+                                    *frame_id,
+                                    image,
+                                );
+                            }
+                            ActiveMedia::Video { frame, .. } => {
+                                r.draw_video_frame(
+                                    gl_painter.gl(),
+                                    &info,
+                                    quad,
+                                    phys_scale,
+                                    filter,
+                                    bg_linear,
+                                    frame,
+                                );
+                            }
+                        }
+                    })),
+                };
+                painter.add(cb);
+            } else if let ActiveMedia::Image {
+                frame_id, image, ..
+            } = &media
+            {
+                let tex_id = self.ensure_fallback_image_tex(ctx, *frame_id, image);
+                let painter = ui.painter_at(canvas_rect);
+                theme::paint_rotated_texture(&painter, tex_id, quad, Color32::WHITE);
+            } else if let ActiveMedia::Video { frame, .. } = &media {
+                if frame.format == FrameFormat::Rgba {
+                    let rgba = RgbaImage::from_raw(
+                        frame.width,
+                        frame.height,
+                        frame.data.as_ref().clone(),
+                    );
+                    if let Some(img) = rgba {
+                        let tex_id = self.ensure_fallback_image_tex(ctx, frame.seq, &img);
+                        let painter = ui.painter_at(canvas_rect);
+                        theme::paint_rotated_texture(&painter, tex_id, quad, Color32::WHITE);
+                    }
+                }
+            }
         } else if let Some((msg, is_err)) = status_msg {
             let color = if is_err { theme::DANGER } else { theme::TEXT_MUTED };
             ui.painter_at(canvas_rect).text(
@@ -1789,7 +1994,8 @@ impl LumenApp {
                                 ("Rueda ratón", "Zoom centrado en el cursor"),
                                 ("Arrastrar / Doble clic", "Mover imagen / Alternar zoom 200%"),
                                 ("+ / -", "Acercar / alejar zoom"),
-                                ("0  /  1", "Ajustar a ventana / Tamaño real 1:1"),
+                                ("0  /  1", "Ajustar a ventana / Píxeles exactos 1:1"),
+                                ("N", "Alternar filtro Lanczos-3 / Píxeles exactos"),
                                 ("R  /  Shift + R", "Rotar 90° derecha / izquierda"),
                                 ("Espacio", "Reproducir o pausar vídeo (o siguiente foto)"),
                                 (",  /  .", "Fotograma anterior / siguiente (pausado)"),
@@ -1884,10 +2090,49 @@ impl eframe::App for LumenApp {
         self.render_modals_and_overlays(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.stop_video();
+        if let (Some(gl), Some(renderer)) = (gl, &self.gl_renderer) {
+            renderer.lock().unwrap_or_else(|e| e.into_inner()).destroy(gl);
+        }
         ffmpeg::kill_all();
     }
+}
+
+impl LumenApp {
+    fn ensure_fallback_image_tex(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        img: &RgbaImage,
+    ) -> egui::TextureId {
+        if let Some((cached_id, tex)) = &self.fallback_tex {
+            if *cached_id == id {
+                return tex.id();
+            }
+        }
+        let tex = ctx.load_texture("lumen-fallback", to_color_image(img), TextureOptions::LINEAR);
+        let tex_id = tex.id();
+        self.fallback_tex = Some((id, tex));
+        tex_id
+    }
+}
+
+fn srgb_u8_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn bg_canvas_linear() -> [f32; 3] {
+    [
+        srgb_u8_to_linear(theme::BG_CANVAS.r()),
+        srgb_u8_to_linear(theme::BG_CANVAS.g()),
+        srgb_u8_to_linear(theme::BG_CANVAS.b()),
+    ]
 }
 
 impl Drop for LumenApp {

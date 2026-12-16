@@ -19,7 +19,7 @@ use crate::image_loader::{decode_with_ffmpeg, decode_with_image_crate, to_color_
 use crate::media::{MediaItem, MediaKind, FFMPEG_ONLY_IMAGE_EXTENSIONS};
 
 /// Thumbnail edge length in pixels.
-pub const THUMB_SIZE: u32 = 200;
+pub const THUMB_SIZE: u32 = 320;
 /// Soft maximum of cached thumbnail textures.
 pub const THUMB_CACHE_MAX: usize = 300;
 /// Image decoding worker threads.
@@ -99,7 +99,11 @@ pub fn make_image_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, Stri
             Err(e) => decode_with_ffmpeg(path, Some(size)).map_err(|_| e)?,
         }
     };
-    Ok(img.thumbnail(size, size))
+    if img.width().max(img.height()) > size {
+        Ok(img.resize(size, size, image::imageops::FilterType::CatmullRom))
+    } else {
+        Ok(img)
+    }
 }
 
 /// Generates a video thumbnail via `ffmpeg` (frame at ~1 s, or the first frame).
@@ -114,7 +118,7 @@ pub fn make_video_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, Stri
         }
         cmd.arg("-i").arg(path).args(["-frames:v", "1", "-an", "-sn", "-vf"]);
         cmd.arg(format!(
-            "scale={size}:{size}:force_original_aspect_ratio=decrease"
+            "scale={size}:{size}:force_original_aspect_ratio=decrease:flags=lanczos"
         ));
         cmd.args(["-f", "image2pipe", "-vcodec", "png", "-"]);
         let bytes = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;

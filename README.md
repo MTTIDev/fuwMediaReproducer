@@ -59,7 +59,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\unregister-windows-default.ps
 | `Rueda ratón` | Zoom centrado en el cursor |
 | `Arrastrar` / `Doble clic` | Mover vista / Alternar Ajustar ↔ 200 % |
 | `+` / `-` | Acercar / alejar zoom |
-| `0` / `1` | Ajustar a ventana / Tamaño real `1:1` |
+| `0` / `1` | Ajustar a ventana / Píxeles exactos `1:1` |
+| `N` | Alternar filtro Lanczos-3 lineal / Píxeles exactos |
 | `R` / `Shift + R` | Rotar vista 90° derecha / izquierda |
 | `Espacio` | Reproducir/pausar vídeo (o siguiente foto) |
 | `,` / `.` | Fotograma anterior / siguiente (en pausa) |
