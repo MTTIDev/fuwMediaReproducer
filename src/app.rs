@@ -195,8 +195,12 @@ impl LumenApp {
         if path.is_dir() {
             self.start_scan(path, None, ctx);
         } else if path.is_file() {
+            let is_image = crate::media::classify(&path) == Some(MediaKind::Image);
             if let Some(parent) = path.parent() {
-                self.start_scan(parent.to_path_buf(), Some(path), ctx);
+                self.start_scan(parent.to_path_buf(), Some(path.clone()), ctx);
+                if is_image {
+                    self.image_loader.request(&path, &[]);
+                }
             }
         } else {
             self.show_toast("Ruta no encontrada");
@@ -234,16 +238,26 @@ impl LumenApp {
         let Some(rx) = &self.scan_rx else {
             return;
         };
-        if let Ok(res) = rx.try_recv() {
-            if res.generation == self.scan_generation {
+        match rx.try_recv() {
+            Ok(res) => {
+                if res.generation == self.scan_generation {
+                    self.scanning = false;
+                    self.scan_rx = None;
+                    self.all_items = res.items;
+                    let target = self
+                        .pending_select_path
+                        .take()
+                        .or_else(|| self.current_item().map(|i| i.path.clone()));
+                    self.rebuild_filtered(target.as_deref(), ctx);
+                    ctx.request_repaint();
+                }
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 self.scanning = false;
                 self.scan_rx = None;
-                self.all_items = res.items;
-                let target = self
-                    .pending_select_path
-                    .take()
-                    .or_else(|| self.current_item().map(|i| i.path.clone()));
-                self.rebuild_filtered(target.as_deref(), ctx);
             }
         }
     }

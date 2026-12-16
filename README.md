@@ -35,6 +35,20 @@ cargo test
 .\target\release\lumenview.exe "C:\ruta\a\tu\carpeta"
 ```
 
+## Establecer como aplicación predeterminada en Windows
+
+Para instalar `lumenview.exe` en `%LOCALAPPDATA%\LumenView` y registrarlo en Windows 11 para todos los formatos de imagen y vídeo compatibles (y abrir directamente la página de aplicaciones predeterminadas de Windows):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\register-windows-default.ps1
+```
+
+Si en algún momento quieres revertir el registro:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\unregister-windows-default.ps1
+```
+
 ## Atajos de teclado
 
 | Atajo | Acción |
