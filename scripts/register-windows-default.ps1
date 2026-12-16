@@ -26,12 +26,12 @@ New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 Copy-Item -LiteralPath $SourceExe -Destination $installExe -Force
 
 $imageExts = @(
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff",
-    ".tga", ".qoi", ".ppm", ".pgm", ".pbm", ".avif", ".heic", ".heif", ".jxl"
+    ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".apng", ".gif", ".webp", ".bmp", ".ico",
+    ".tif", ".tiff", ".tga", ".qoi", ".ppm", ".pgm", ".pbm", ".avif", ".heic", ".heif", ".jxl"
 )
 $videoExts = @(
     ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".m4v",
-    ".mpg", ".mpeg", ".ts", ".3gp", ".ogv"
+    ".mpg", ".mpeg", ".ts", ".m2ts", ".mts", ".3gp", ".ogv"
 )
 
 $openCmd = "`"$installExe`" `"%1`""
@@ -69,23 +69,48 @@ foreach ($ext in ($imageExts + $videoExts)) {
 Set-RegString "Software\fuwMediaReproducer\Capabilities" "ApplicationName" "fuwMediaReproducer"
 Set-RegString "Software\fuwMediaReproducer\Capabilities" "ApplicationDescription" "Fast, 100% private, pure-Rust native image & video viewer"
 
-foreach ($ext in $imageExts) {
-    Set-RegString "Software\fuwMediaReproducer\Capabilities\FileAssociations" $ext "fuwMediaReproducer.Image"
-    $owp = $hkcu.CreateSubKey("Software\Classes\$ext\OpenWithProgids", $true)
-    try {
-        $owp.SetValue("fuwMediaReproducer.Image", [byte[]]@(), [Microsoft.Win32.RegistryValueKind]::None)
-    } finally {
-        $owp.Dispose()
+function Test-HasUserChoice([string]$ext) {
+    $subKeys = @(
+        "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\UserChoice",
+        "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\UserChoiceLatest",
+        "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\UserChoiceLatest\ProgId"
+    )
+    foreach ($sub in $subKeys) {
+        $k = $hkcu.OpenSubKey($sub, $false)
+        if ($null -ne $k) {
+            try {
+                $val = $k.GetValue("ProgId", $null)
+                if ($val -is [string] -and -not [string]::IsNullOrWhiteSpace($val)) {
+                    return $true
+                }
+            } finally {
+                $k.Dispose()
+            }
+        }
     }
+    return $false
 }
 
-foreach ($ext in $videoExts) {
-    Set-RegString "Software\fuwMediaReproducer\Capabilities\FileAssociations" $ext "fuwMediaReproducer.Video"
-    $owp = $hkcu.CreateSubKey("Software\Classes\$ext\OpenWithProgids", $true)
-    try {
-        $owp.SetValue("fuwMediaReproducer.Video", [byte[]]@(), [Microsoft.Win32.RegistryValueKind]::None)
-    } finally {
-        $owp.Dispose()
+$autoDefaultExts = @()
+$extGroups = @(
+    @{ Exts = $imageExts; ProgId = "fuwMediaReproducer.Image" },
+    @{ Exts = $videoExts; ProgId = "fuwMediaReproducer.Video" }
+)
+
+foreach ($group in $extGroups) {
+    $progId = $group.ProgId
+    foreach ($ext in $group.Exts) {
+        Set-RegString "Software\fuwMediaReproducer\Capabilities\FileAssociations" $ext $progId
+        $owp = $hkcu.CreateSubKey("Software\Classes\$ext\OpenWithProgids", $true)
+        try {
+            $owp.SetValue($progId, [byte[]]@(), [Microsoft.Win32.RegistryValueKind]::None)
+        } finally {
+            $owp.Dispose()
+        }
+        if (-not (Test-HasUserChoice $ext)) {
+            Set-RegString "Software\Classes\$ext" "" $progId
+            $autoDefaultExts += $ext
+        }
     }
 }
 
@@ -103,7 +128,8 @@ public static class FuwShellNotify {
 [FuwShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
 
 Write-Host "fuwMediaReproducer installed at: $installExe"
-Write-Host "Registered formats: $($imageExts.Count) image + $($videoExts.Count) video"
+Write-Host "Registered formats: $($imageExts.Count) image + $($videoExts.Count) video ($($imageExts.Count + $videoExts.Count) total)"
+Write-Host "Per-user fallback defaults assigned ($($autoDefaultExts.Count)): $($autoDefaultExts -join ', ')"
 
 if (-not $NoOpenSettings) {
     Start-Process "ms-settings:defaultapps?registeredAppUser=fuwMediaReproducer"

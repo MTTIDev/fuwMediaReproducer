@@ -9,10 +9,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $exts = @(
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff",
-    ".tga", ".qoi", ".ppm", ".pgm", ".pbm", ".avif", ".heic", ".heif", ".jxl",
+    ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".apng", ".gif", ".webp", ".bmp", ".ico",
+    ".tif", ".tiff", ".tga", ".qoi", ".ppm", ".pgm", ".pbm", ".avif", ".heic", ".heif", ".jxl",
     ".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".flv", ".m4v",
-    ".mpg", ".mpeg", ".ts", ".3gp", ".ogv"
+    ".mpg", ".mpeg", ".ts", ".m2ts", ".mts", ".3gp", ".ogv"
 )
 
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
@@ -43,6 +43,17 @@ foreach ($ext in $exts) {
             $owp.DeleteValue("fuwMediaReproducer.Video", $false)
         } finally {
             $owp.Dispose()
+        }
+    }
+    $cls = $hkcu.OpenSubKey("Software\Classes\$ext", $true)
+    if ($null -ne $cls) {
+        try {
+            $def = $cls.GetValue("", $null)
+            if ($def -eq "fuwMediaReproducer.Image" -or $def -eq "fuwMediaReproducer.Video") {
+                $cls.DeleteValue("", $false)
+            }
+        } finally {
+            $cls.Dispose()
         }
     }
 }

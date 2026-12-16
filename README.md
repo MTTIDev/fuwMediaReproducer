@@ -27,8 +27,8 @@ A fast, **100% private**, pure-Rust native image and video folder viewer (`efram
 
 ## Supported Formats
 
-- **Images**: `jpg`, `jpeg`, `png`, `gif` (animated), `webp` (static & animated), `bmp`, `ico`, `tif`, `tiff`, `tga`, `qoi`, `ppm`, `pgm`, `pbm`, plus `avif`, `heic`, `heif`, `jxl` via local `ffmpeg`.
-- **Videos**: `mp4`, `mkv`, `webm`, `mov`, `avi`, `wmv`, `flv`, `m4v`, `mpg`, `mpeg`, `ts`, `3gp`, `ogv`.
+- **Images**: `jpg`, `jpeg`, `jfif`, `jpe`, `png`, `apng`, `gif` (animated), `webp` (static & animated), `bmp`, `ico`, `tif`, `tiff`, `tga`, `qoi`, `ppm`, `pgm`, `pbm`, plus `avif`, `heic`, `heif`, `jxl` via local `ffmpeg`.
+- **Videos**: `mp4`, `mkv`, `webm`, `mov`, `avi`, `wmv`, `flv`, `m4v`, `mpg`, `mpeg`, `ts`, `m2ts`, `mts`, `3gp`, `ogv`.
 
 ## Requirements & Building
 
@@ -48,7 +48,7 @@ cargo test
 
 ## Set as Default App on Windows 11
 
-To install `fuwMediaReproducer.exe` into `%LOCALAPPDATA%\fuwMediaReproducer`, register all 31 supported image & video extensions in `HKCU`, and open Windows 11 **Default apps** directly on `fuwMediaReproducer`:
+To install `fuwMediaReproducer.exe` into `%LOCALAPPDATA%\fuwMediaReproducer`, register all 36 supported image & video extensions in `HKCU` (setting per-user defaults automatically for unowned extensions), and open Windows 11 **Default apps** directly on `fuwMediaReproducer`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\register-windows-default.ps1

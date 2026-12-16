@@ -12,13 +12,14 @@ use crate::i18n::Language;
 
 /// Image file extensions (lower-case, without dot).
 pub const IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "qoi", "ppm", "pgm",
-    "pbm", "avif", "heic", "heif", "jxl",
+    "jpg", "jpeg", "jfif", "jpe", "png", "apng", "gif", "webp", "bmp", "ico", "tif", "tiff",
+    "tga", "qoi", "ppm", "pgm", "pbm", "avif", "heic", "heif", "jxl",
 ];
 
 /// Video file extensions (lower-case, without dot).
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "mpg", "mpeg", "ts", "3gp", "ogv",
+    "mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "mpg", "mpeg", "ts", "m2ts",
+    "mts", "3gp", "ogv",
 ];
 
 /// Image formats that the pure-Rust `image` crate cannot decode in this build
@@ -351,8 +352,10 @@ mod tests {
     #[test]
     fn classification() {
         assert_eq!(classify(Path::new("a.JPG")), Some(MediaKind::Image));
+        assert_eq!(classify(Path::new("a.jfif")), Some(MediaKind::Image));
         assert_eq!(classify(Path::new("a.heic")), Some(MediaKind::Image));
         assert_eq!(classify(Path::new("a.mkv")), Some(MediaKind::Video));
+        assert_eq!(classify(Path::new("a.m2ts")), Some(MediaKind::Video));
         assert_eq!(classify(Path::new("a.txt")), None);
         assert_eq!(classify(Path::new("noext")), None);
     }
