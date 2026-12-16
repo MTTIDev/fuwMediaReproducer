@@ -5,15 +5,17 @@ use std::path::PathBuf;
 use eframe::egui;
 use fuw_media_reproducer::app::FuwApp;
 use fuw_media_reproducer::ffmpeg;
+use fuw_media_reproducer::win_job;
 
 fn main() -> eframe::Result<()> {
+    win_job::init_job_object();
     let initial_path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("fuwMediaReproducer")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_min_inner_size([760.0, 480.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

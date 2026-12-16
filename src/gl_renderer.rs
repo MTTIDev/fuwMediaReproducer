@@ -1052,8 +1052,9 @@ impl MediaGlRenderer {
         }
     }
 
-    /// Draws an AI-super-resolved overlay (image crop or real-time video frame) using
-    /// its dedicated texture slot so the underlying base slot stays uploaded without churn.
+    /// Draws an AI-super-resolved overlay (image crop, real-time video frame, or
+    /// paused-frame reconstruction) optionally clipped right of `wipe_x_points`
+    /// for split-wipe comparison.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_ai_overlay(
         &mut self,
@@ -1065,6 +1066,32 @@ impl MediaGlRenderer {
         bg_linear: [f32; 3],
         ai_seq: u64,
         img: &RgbaImage,
+    ) {
+        self.draw_ai_overlay_with_wipe(
+            gl,
+            info,
+            quad,
+            ai_phys_scale,
+            sharpness,
+            bg_linear,
+            ai_seq,
+            img,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ai_overlay_with_wipe(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        quad: [Pos2; 4],
+        ai_phys_scale: f32,
+        sharpness: f32,
+        bg_linear: [f32; 3],
+        ai_seq: u64,
+        img: &RgbaImage,
+        wipe_x_points: Option<f32>,
     ) {
         if self.destroyed {
             return;
@@ -1082,7 +1109,7 @@ impl MediaGlRenderer {
             let uploaded = self.upload_into_slot(gl, &mut slot_opt, ai_seq, w, h, img);
             self.ai_slot = slot_opt;
             if let Some((tex, sw, sh, max_lod)) = uploaded {
-                self.present_texture(
+                self.present_texture_with_wipe(
                     gl,
                     info,
                     quad,
@@ -1095,6 +1122,7 @@ impl MediaGlRenderer {
                     true,
                     sharpness * 0.4,
                     bg_linear,
+                    wipe_x_points,
                 );
             }
         }
@@ -1497,6 +1525,29 @@ impl MediaGlRenderer {
         sharpness: f32,
         bg_linear: [f32; 3],
     ) {
+        self.present_texture_with_wipe(
+            gl, info, quad, tex, w, h, max_lod, phys_scale, filter, enable_fsr, sharpness,
+            bg_linear, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn present_texture_with_wipe(
+        &mut self,
+        gl: &glow::Context,
+        info: &egui::PaintCallbackInfo,
+        quad: [Pos2; 4],
+        tex: glow::Texture,
+        w: u32,
+        h: u32,
+        max_lod: i32,
+        phys_scale: f32,
+        filter: FilterMode,
+        enable_fsr: bool,
+        sharpness: f32,
+        bg_linear: [f32; 3],
+        wipe_x_points: Option<f32>,
+    ) {
         let vp = info.viewport_in_pixels();
         if vp.width_px <= 0 || vp.height_px <= 0 {
             return;
@@ -1505,6 +1556,18 @@ impl MediaGlRenderer {
         if clip.width_px <= 0 || clip.height_px <= 0 {
             return;
         }
+        let (sc_left, sc_width) = if let Some(wx) = wipe_x_points {
+            let wipe_px = (wx * info.pixels_per_point).round() as i32;
+            let left = clip.left_px.max(wipe_px);
+            let right = clip.left_px + clip.width_px;
+            let width = right - left;
+            if width <= 0 {
+                return;
+            }
+            (left, width)
+        } else {
+            (clip.left_px, clip.width_px)
+        };
 
         let mut vp_ndc = [0.0f32; 8];
         for i in 0..4 {
@@ -1563,12 +1626,7 @@ impl MediaGlRenderer {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
                 gl.enable(glow::SCISSOR_TEST);
-                gl.scissor(
-                    clip.left_px,
-                    clip.from_bottom_px,
-                    clip.width_px,
-                    clip.height_px,
-                );
+                gl.scissor(sc_left, clip.from_bottom_px, sc_width, clip.height_px);
 
                 gl.use_program(Some(self.rcas_prog.program));
                 gl.active_texture(glow::TEXTURE0);
@@ -1595,12 +1653,7 @@ impl MediaGlRenderer {
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
         gl.enable(glow::SCISSOR_TEST);
-        gl.scissor(
-            clip.left_px,
-            clip.from_bottom_px,
-            clip.width_px,
-            clip.height_px,
-        );
+        gl.scissor(sc_left, clip.from_bottom_px, sc_width, clip.height_px);
 
         gl.use_program(Some(self.present_prog.program));
         gl.active_texture(glow::TEXTURE0);

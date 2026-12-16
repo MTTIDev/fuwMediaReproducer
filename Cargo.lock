@@ -815,12 +815,14 @@ dependencies = [
  "kamadak-exif",
  "moxcms",
  "ort",
+ "raw-window-handle",
  "rfd",
  "rodio",
  "serde_json",
  "sha2",
  "trash",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

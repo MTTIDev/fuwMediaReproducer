@@ -135,7 +135,18 @@ pub struct VideoInfo {
     pub matrix: ColorMatrix,
     pub range: ColorRange,
     pub is_hdr: bool,
+    pub sar_corrected: bool,
     pub decode_format: FrameFormat,
+}
+
+fn parse_sar(s: &str) -> Option<(u32, u32)> {
+    let mut it = s.split(':');
+    let n: u32 = it.next()?.trim().parse().ok()?;
+    let d: u32 = it.next()?.trim().parse().ok()?;
+    if n == 0 || d == 0 || n == d {
+        return None;
+    }
+    Some((n, d))
 }
 
 fn parse_rate(s: &str) -> Option<f64> {
@@ -207,6 +218,26 @@ pub fn parse_probe_json(json: &str) -> Result<VideoInfo, String> {
     if width == 0 || height == 0 {
         return Err("unknown video dimensions".into());
     }
+
+    // Apply non-square Sample Aspect Ratio (SAR) before rotation swap so display
+    // dimensions reflect the true visual aspect ratio (e.g., anamorphic 720x480 16:9).
+    let sar_corrected = if let Some((sn, sd)) = video["sample_aspect_ratio"]
+        .as_str()
+        .and_then(parse_sar)
+    {
+        let ratio = sn as f64 / sd as f64;
+        if ratio > 1.005 {
+            width = (((width as f64 * ratio) / 2.0).round() as u32 * 2).max(2);
+            true
+        } else if ratio < 0.995 {
+            height = (((height as f64 / ratio) / 2.0).round() as u32 * 2).max(2);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     // Rotation from side data (modern ffmpeg) or the legacy `rotate` tag.
     let mut rotation = video["tags"]["rotate"]
@@ -294,6 +325,7 @@ pub fn parse_probe_json(json: &str) -> Result<VideoInfo, String> {
         matrix,
         range,
         is_hdr,
+        sar_corrected,
         decode_format,
     })
 }
@@ -360,9 +392,9 @@ fn video_command(path: &Path, start: f64, w: u32, h: u32, info: &VideoInfo) -> s
         ));
     }
 
-    if w != info.width || h != info.height {
+    if w != info.width || h != info.height || info.sar_corrected {
         vf_parts.push(format!(
-            "scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp"
+            "scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp,setsar=1"
         ));
     }
 
@@ -748,11 +780,14 @@ pub struct VideoPlayer {
     finished: bool,
     need_preview: bool,
     resync_on_play: bool,
-    autoplay: bool,
+    pub autoplay: bool,
     pub speed: f32,
     pub volume: f32,
     pub muted: bool,
     pub looping: bool,
+    opened_at: Instant,
+    first_frame_at: Option<Instant>,
+    late_frames: u64,
 }
 
 impl VideoPlayer {
@@ -789,7 +824,47 @@ impl VideoPlayer {
             volume: 1.0,
             muted: false,
             looping: false,
+            opened_at: Instant::now(),
+            first_frame_at: None,
+            late_frames: 0,
         }
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.video.as_ref().map(|v| v.rx().len()).unwrap_or(0)
+    }
+
+    pub fn late_frames(&self) -> u64 {
+        self.late_frames
+    }
+
+    pub fn reset_late_frames(&mut self) {
+        self.late_frames = 0;
+    }
+
+    pub fn opened_at(&self) -> Instant {
+        self.opened_at
+    }
+
+    pub fn first_frame_at(&self) -> Option<Instant> {
+        self.first_frame_at
+    }
+
+    /// Pauses playback/audio during seek-bar dragging and returns whether it was playing.
+    pub fn pause_for_scrub(&mut self) -> bool {
+        let was_playing = self.playing;
+        if was_playing {
+            self.pause();
+        }
+        was_playing
+    }
+
+    /// Commits a scrub target seek and resumes playback if `resume` is true.
+    pub fn finish_scrub(&mut self, t: f64, resume: bool) {
+        if resume {
+            self.playing = true;
+        }
+        self.seek(t);
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1006,6 +1081,9 @@ impl VideoPlayer {
     }
 
     fn present(&mut self, ctx: &egui::Context, f: VideoFrame) {
+        if self.first_frame_at.is_none() {
+            self.first_frame_at = Some(Instant::now());
+        }
         self.current_pts = f.pts;
         self.current_frame = Some(f);
         ctx.request_repaint();
@@ -1058,6 +1136,9 @@ impl VideoPlayer {
                     },
                 };
                 if f.pts <= t + half_frame {
+                    if newest.is_some() {
+                        self.late_frames = self.late_frames.saturating_add(1);
+                    }
                     newest = Some(f);
                 } else {
                     self.pending = Some(f);
@@ -1209,5 +1290,23 @@ mod tests {
         assert_eq!(f444.matrix, ColorMatrix::Bt601);
         assert_eq!(f444.range, ColorRange::Full);
         assert_eq!(f444.decode_format, FrameFormat::Yuv444p);
+        assert!(!f444.sar_corrected);
+    }
+
+    #[test]
+    fn parse_probe_anamorphic_sar() {
+        let json = r#"{
+            "streams": [
+                {"codec_type":"video","codec_name":"mpeg2video","width":720,"height":480,
+                 "sample_aspect_ratio":"32:27","pix_fmt":"yuv420p",
+                 "color_space":"smpte170m","avg_frame_rate":"30000/1001"}
+            ],
+            "format": {"duration":"120.0","format_name":"mpeg"}
+        }"#;
+        let info = parse_probe_json(json).unwrap();
+        assert!(info.sar_corrected);
+        assert_eq!(info.height, 480);
+        // 720 * 32 / 27 = 853.33 -> even 854
+        assert_eq!(info.width, 854);
     }
 }

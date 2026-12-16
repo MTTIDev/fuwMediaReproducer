@@ -7,18 +7,21 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
-use image::{ImageBuffer, Rgba, RgbaImage};
+use image::RgbaImage;
 use ort::environment::Environment;
 use ort::session::Session;
-use ort::value::TensorRef;
+use ort::value::ValueType;
 use sha2::{Digest, Sha256};
 
+use crate::ai_tiling;
+
+use crate::mailbox::LatestSlot;
 use crate::settings::AiModelId;
 
 pub const TILE_INNER: u32 = 256;
@@ -39,9 +42,12 @@ pub struct ModelSpec {
     pub expected_bytes: u64,
     pub sha256: &'static str,
     pub scale: u32,
+    pub tile_in: u32,
+    pub tile_pad: u32,
+    pub dim_symbols: Option<[&'static str; 3]>,
 }
 
-const MODEL_SPECS: [ModelSpec; 6] = [
+const MODEL_SPECS: [ModelSpec; 8] = [
     ModelSpec {
         id: AiModelId::ClearReality4x,
         filename: "4x-ClearRealityV1-fp32-opset17.onnx",
@@ -49,6 +55,9 @@ const MODEL_SPECS: [ModelSpec; 6] = [
         expected_bytes: 1_718_947,
         sha256: "bbce9d5a653281cfae07788d620bd4ec45712709bdf6349a06a893159efd97ce",
         scale: 4,
+        tile_in: TILE_IN,
+        tile_pad: TILE_PAD,
+        dim_symbols: None,
     },
     ModelSpec {
         id: AiModelId::RealEsrGeneral4x,
@@ -57,6 +66,9 @@ const MODEL_SPECS: [ModelSpec; 6] = [
         expected_bytes: 4_868_759,
         sha256: "e8db65652ed421c2f8c92645d8f6fc6b07fd2868a916fdaa1a99c8d28091f097",
         scale: 4,
+        tile_in: TILE_IN,
+        tile_pad: TILE_PAD,
+        dim_symbols: None,
     },
     ModelSpec {
         id: AiModelId::UltraSharpV2_4x,
@@ -65,6 +77,9 @@ const MODEL_SPECS: [ModelSpec; 6] = [
         expected_bytes: 51_800_517,
         sha256: "6c0201e3403745f39a9aa5273c50ed084cf6c4af5a71a4654c30252cf19bf0a5",
         scale: 4,
+        tile_in: 256,
+        tile_pad: 16,
+        dim_symbols: Some(["batch_size", "width", "height"]),
     },
     ModelSpec {
         id: AiModelId::Span2xFast,
@@ -73,6 +88,9 @@ const MODEL_SPECS: [ModelSpec; 6] = [
         expected_bytes: 1_659_067,
         sha256: "7856a5386629b8e46cbf8a75b3446ed1ba20338c91d92d2ec961b0414b8d2d3a",
         scale: 2,
+        tile_in: TILE_IN,
+        tile_pad: TILE_PAD,
+        dim_symbols: None,
     },
     ModelSpec {
         id: AiModelId::NomosCompact2x,
@@ -81,6 +99,9 @@ const MODEL_SPECS: [ModelSpec; 6] = [
         expected_bytes: 2_411_189,
         sha256: "75c3f46fb2efd5866d35a39ccd15ffed3277c5afe6da16e6351276a8a087b5e7",
         scale: 2,
+        tile_in: TILE_IN,
+        tile_pad: TILE_PAD,
+        dim_symbols: None,
     },
     ModelSpec {
         id: AiModelId::SuperScaleSpan1x,
@@ -89,6 +110,31 @@ const MODEL_SPECS: [ModelSpec; 6] = [
         expected_bytes: 1_643_127,
         sha256: "8aa72ec6913e7255f96cecc37eec05d078be82a63ced271c0fa532108f1d4a2d",
         scale: 1,
+        tile_in: TILE_IN,
+        tile_pad: TILE_PAD,
+        dim_symbols: None,
+    },
+    ModelSpec {
+        id: AiModelId::RealWebPhotoDat2_4x,
+        filename: "4xRealWebPhoto_v4_dat2_fp32_opset17.onnx",
+        url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4xRealWebPhoto_v4_dat2_fp32_opset17.onnx",
+        expected_bytes: 48_760_847,
+        sha256: "a9a3a9099e0108b793556ed9cf2123a61a727bbc611dd8d93475f7144596589e",
+        scale: 4,
+        tile_in: 256,
+        tile_pad: 16,
+        dim_symbols: Some(["batch_size", "height", "width"]),
+    },
+    ModelSpec {
+        id: AiModelId::NomosWebPhotoPlksr4x,
+        filename: "4xNomosWebPhoto_RealPLKSR.onnx",
+        url: "https://huggingface.co/huggingworld/onnx-image-models/resolve/main/4xNomosWebPhoto_RealPLKSR.onnx",
+        expected_bytes: 29_943_222,
+        sha256: "012c34d6223af4cc65f30f3aae26b63e1eea101652471cbbaff83066651ccbe5",
+        scale: 4,
+        tile_in: 512,
+        tile_pad: 16,
+        dim_symbols: Some(["", "input_height", "input_width"]),
     },
 ];
 
@@ -163,53 +209,7 @@ struct AiJob {
     rect: [u32; 4],
 }
 
-#[derive(Default)]
-struct MailboxState {
-    pending: Option<AiJob>,
-    closed: bool,
-}
-
-struct Mailbox {
-    state: Mutex<MailboxState>,
-    cv: Condvar,
-}
-
-impl Mailbox {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(MailboxState::default()),
-            cv: Condvar::new(),
-        }
-    }
-
-    fn post(&self, job: AiJob) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.closed {
-            guard.pending = Some(job);
-            self.cv.notify_one();
-        }
-    }
-
-    fn take_blocking(&self) -> Option<AiJob> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(job) = guard.pending.take() {
-                return Some(job);
-            }
-            if guard.closed {
-                return None;
-            }
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    fn close(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
-        guard.pending = None;
-        self.cv.notify_all();
-    }
-}
+type Mailbox = LatestSlot<AiJob>;
 
 /// Manages asynchronous crop super-resolution and on-demand model downloads.
 pub struct AiUpscaler {
@@ -419,12 +419,7 @@ impl AiUpscaler {
                 self.clear_cache();
             }
         }
-        if let Some(path) = model_path(model) {
-            if path.exists() {
-                fs::remove_file(&path).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
+        delete_model_file(model)
     }
 
     pub fn shutdown(&mut self) {
@@ -445,6 +440,16 @@ impl Drop for AiUpscaler {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Deletes the local `.onnx` file for `model` if present.
+pub fn delete_model_file(model: AiModelId) -> Result<(), String> {
+    if let Some(path) = model_path(model) {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Computes an expanded, 32-pixel-aligned crop rectangle around `visible`,
@@ -648,8 +653,36 @@ fn ort_env() -> Result<&'static Environment, String> {
         .map_err(Clone::clone)
 }
 
+/// Optional session creation tuning (e.g. pinning dynamic input dims for DirectML).
+#[derive(Debug, Clone, Default)]
+pub struct SessionOpts {
+    pub dim_overrides: Vec<(String, i64)>,
+    pub force_cpu: bool,
+}
+
+/// Inspects input tensor `[0]` shape and symbolic dimension names.
+pub fn inspect_input_dims(session: &Session) -> (Vec<i64>, Vec<String>) {
+    let Some(inp) = session.inputs().first() else {
+        return (Vec::new(), Vec::new());
+    };
+    if let ValueType::Tensor {
+        shape,
+        dimension_symbols,
+        ..
+    } = inp.dtype()
+    {
+        (shape.to_vec(), dimension_symbols.to_vec())
+    } else {
+        (Vec::new(), Vec::new())
+    }
+}
+
 #[cfg(windows)]
-fn try_load_directml_session(env: &Environment, model_path: &Path) -> ort::Result<Session> {
+fn try_load_directml_session(
+    env: &Environment,
+    model_path: &Path,
+    opts: &SessionOpts,
+) -> ort::Result<Session> {
     let dml = ort::ep::DirectML::default()
         .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
         .build()
@@ -658,16 +691,33 @@ fn try_load_directml_session(env: &Environment, model_path: &Path) -> ort::Resul
         .with_execution_providers([dml])?
         .with_memory_pattern(false)?
         .with_parallel_execution(false)?;
+    for (name, val) in &opts.dim_overrides {
+        if !name.is_empty() && *val > 0 {
+            builder = builder.with_dimension_override(name, *val)?;
+        }
+    }
     builder.commit_from_file(model_path)
 }
 
-pub(crate) fn load_session(model_path: &Path) -> Result<(Session, &'static str), String> {
+pub fn load_session_with_opts(
+    model_path: &Path,
+    opts: &SessionOpts,
+) -> Result<(Session, &'static str), String> {
     let env = ort_env()?;
 
     #[cfg(windows)]
-    if let Ok(session) = try_load_directml_session(env, model_path) {
-        return Ok((session, BACKEND_DIRECTML));
+    if !opts.force_cpu {
+        if !opts.dim_overrides.is_empty() {
+            if let Ok(session) = try_load_directml_session(env, model_path, opts) {
+                return Ok((session, BACKEND_DIRECTML));
+            }
+        }
+        if let Ok(session) = try_load_directml_session(env, model_path, &SessionOpts::default()) {
+            return Ok((session, BACKEND_DIRECTML));
+        }
     }
+    #[cfg(not(windows))]
+    let _ = opts;
 
     let session = Session::builder(env)
         .map_err(|e| e.to_string())?
@@ -676,21 +726,13 @@ pub(crate) fn load_session(model_path: &Path) -> Result<(Session, &'static str),
     Ok((session, BACKEND_CPU))
 }
 
+pub(crate) fn load_session(model_path: &Path) -> Result<(Session, &'static str), String> {
+    load_session_with_opts(model_path, &SessionOpts::default())
+}
+
 #[inline]
 pub(crate) fn reflect_index(idx: i32, len: i32) -> u32 {
-    if len <= 1 {
-        return 0;
-    }
-    let mut i = idx;
-    while i < 0 || i >= len {
-        if i < 0 {
-            i = -i;
-        }
-        if i >= len {
-            i = 2 * len - 2 - i;
-        }
-    }
-    i as u32
+    ai_tiling::reflect_index(idx, len)
 }
 
 /// Runs tiled 4x ONNX super-resolution on `crop_rect` within `full_img`.
@@ -700,151 +742,16 @@ pub fn upscale_crop_with_session(
     crop_rect: [u32; 4],
     cancel_check: &dyn Fn() -> bool,
 ) -> Result<Option<RgbaImage>, String> {
-    let [cx, cy, cw, ch] = crop_rect;
-    if cw == 0 || ch == 0 {
-        return Err("empty crop rectangle".into());
-    }
-    let img_w = full_img.width() as i32;
-    let img_h = full_img.height() as i32;
-    let in_side = TILE_IN as usize;
-    let plane = in_side * in_side;
-    let mut input_buf = vec![0.0f32; 3 * plane];
-
-    let mut out_img: Option<RgbaImage> = None;
-    let mut out_scale: u32 = 4;
-
-    let mut ty = 0u32;
-    while ty < ch {
-        let th = TILE_INNER.min(ch - ty);
-        let mut tx = 0u32;
-        while tx < cw {
-            if cancel_check() {
-                return Ok(None);
-            }
-            let tw = TILE_INNER.min(cw - tx);
-
-            for y in 0..in_side {
-                let sy = cy as i32 + ty as i32 - TILE_PAD as i32 + y as i32;
-                let ry = reflect_index(sy, img_h);
-                for x in 0..in_side {
-                    let sx = cx as i32 + tx as i32 - TILE_PAD as i32 + x as i32;
-                    let rx = reflect_index(sx, img_w);
-                    let px = full_img.get_pixel(rx, ry);
-                    let idx = y * in_side + x;
-                    input_buf[idx] = px[0] as f32 / 255.0;
-                    input_buf[plane + idx] = px[1] as f32 / 255.0;
-                    input_buf[2 * plane + idx] = px[2] as f32 / 255.0;
-                }
-            }
-
-            let tensor = TensorRef::from_array_view(([1usize, 3, in_side, in_side], &*input_buf))
-                .map_err(|e| e.to_string())?;
-            let outputs = session
-                .run(ort::inputs![tensor])
-                .map_err(|e| e.to_string())?;
-            if outputs.len() == 0 {
-                return Err("ONNX model returned zero outputs".into());
-            }
-            let (out_shape, out_data) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| e.to_string())?;
-            let dims: &[i64] = out_shape;
-            if dims.len() != 4 || dims[1] != 3 || dims[2] <= 0 || dims[3] <= 0 {
-                return Err(format!("Unexpected ONNX output shape: {dims:?}"));
-            }
-            let out_h = dims[2] as usize;
-            let out_w = dims[3] as usize;
-            let scale = (out_h as u32) / TILE_IN;
-            if scale == 0 || (scale * TILE_IN) as usize != out_h || out_w != out_h {
-                return Err(format!("Unexpected ONNX tile output size: {out_w}x{out_h}"));
-            }
-
-            if out_img.is_none() {
-                out_scale = scale;
-                out_img = Some(ImageBuffer::from_pixel(
-                    cw * scale,
-                    ch * scale,
-                    Rgba([0, 0, 0, 255]),
-                ));
-            }
-            let dst = out_img.as_mut().expect("allocated");
-            let out_plane = out_h * out_w;
-            let pad_out = (TILE_PAD * scale) as usize;
-            let copy_w = (tw * scale) as usize;
-            let copy_h = (th * scale) as usize;
-            let dst_base_x = (tx * scale) as usize;
-            let dst_base_y = (ty * scale) as usize;
-
-            for dy in 0..copy_h {
-                let oy = pad_out + dy;
-                let row_off = oy * out_w;
-                for dx in 0..copy_w {
-                    let ox = pad_out + dx;
-                    let idx = row_off + ox;
-                    let r = (out_data[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let g = (out_data[out_plane + idx].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let b = (out_data[2 * out_plane + idx].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    dst.put_pixel(
-                        (dst_base_x + dx) as u32,
-                        (dst_base_y + dy) as u32,
-                        Rgba([r, g, b, 255]),
-                    );
-                }
-            }
-
-            tx += TILE_INNER;
-        }
-        ty += TILE_INNER;
-    }
-
-    let mut dst = out_img.ok_or_else(|| "no tiles processed".to_string())?;
-    upsample_crop_alpha_if_needed(full_img, crop_rect, out_scale, &mut dst);
-    Ok(Some(dst))
-}
-
-fn upsample_crop_alpha_if_needed(
-    full_img: &RgbaImage,
-    crop_rect: [u32; 4],
-    scale: u32,
-    dst: &mut RgbaImage,
-) {
-    let [cx, cy, cw, ch] = crop_rect;
-    let mut has_alpha = false;
-    'scan: for y in 0..ch {
-        for x in 0..cw {
-            if full_img.get_pixel(cx + x, cy + y)[3] < 255 {
-                has_alpha = true;
-                break 'scan;
-            }
-        }
-    }
-    if !has_alpha {
-        return;
-    }
-    let dw = dst.width();
-    let dh = dst.height();
-    let s = scale as f32;
-    for dy in 0..dh {
-        let sy_f = ((dy as f32 + 0.5) / s - 0.5).clamp(0.0, (ch - 1) as f32);
-        let y0 = sy_f.floor() as u32;
-        let y1 = (y0 + 1).min(ch - 1);
-        let fy = sy_f - y0 as f32;
-        for dx in 0..dw {
-            let sx_f = ((dx as f32 + 0.5) / s - 0.5).clamp(0.0, (cw - 1) as f32);
-            let x0 = sx_f.floor() as u32;
-            let x1 = (x0 + 1).min(cw - 1);
-            let fx = sx_f - x0 as f32;
-
-            let a00 = full_img.get_pixel(cx + x0, cy + y0)[3] as f32;
-            let a10 = full_img.get_pixel(cx + x1, cy + y0)[3] as f32;
-            let a01 = full_img.get_pixel(cx + x0, cy + y1)[3] as f32;
-            let a11 = full_img.get_pixel(cx + x1, cy + y1)[3] as f32;
-            let top = a00 + (a10 - a00) * fx;
-            let bot = a01 + (a11 - a01) * fx;
-            let a = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
-            dst.get_pixel_mut(dx, dy)[3] = a;
-        }
-    }
+    Ok(ai_tiling::run_tiled_inference(
+        session,
+        full_img,
+        crop_rect,
+        TILE_IN,
+        TILE_PAD,
+        cancel_check,
+        None,
+    )?
+    .map(|(img, _)| img))
 }
 
 /// Synchronously runs 4x ONNX super-resolution on `img` using `model_path`.

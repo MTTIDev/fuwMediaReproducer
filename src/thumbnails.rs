@@ -4,19 +4,26 @@
 //! a LIFO job queue (newest = most relevant while scrolling) and jobs that
 //! have not been requested again for a few frames are pruned, which cancels
 //! work for items that scrolled out of view.
+//!
+//! Video thumbnails use our fast single-thread raw-`rgb24` keyframe pipeline
+//! and piggyback a duration query so Gallery & Filmstrip can display length
+//! chips immediately.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use eframe::egui::{self, TextureHandle, TextureOptions};
-use image::DynamicImage;
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use image::{DynamicImage, RgbImage};
 
-use crate::ffmpeg;
+use crate::ffmpeg::{self, ProcessPriority};
 use crate::image_loader::{decode_with_ffmpeg, decode_with_image_crate, to_color_image};
 use crate::media::{MediaItem, MediaKind, FFMPEG_ONLY_IMAGE_EXTENSIONS};
+use crate::scrub_preview::decode_preview_image;
+use crate::video_player::{parse_probe_json, VideoInfo};
 
 /// Thumbnail edge length in pixels.
 pub const THUMB_SIZE: u32 = 320;
@@ -106,33 +113,87 @@ pub fn make_image_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, Stri
     }
 }
 
-/// Generates a video thumbnail via `ffmpeg` (frame at ~1 s, or the first frame).
-pub fn make_video_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, String> {
+fn quick_probe_video_for_thumb(path: &Path) -> Result<VideoInfo, String> {
+    let mut cmd = ffmpeg::ffprobe_with(ProcessPriority::BelowNormal);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path);
+    let out = ffmpeg::run_capture_with_timeout(cmd, Duration::from_secs(3))
+        .map_err(|e| format!("ffprobe: {e}"))?;
+    parse_probe_json(&String::from_utf8_lossy(&out))
+}
+
+fn color_image_to_dynamic(ci: ColorImage) -> Option<DynamicImage> {
+    let [wu, hu] = ci.resolution();
+    let w = wu as u32;
+    let h = hu as u32;
+    let mut rgb = Vec::with_capacity(wu * hu * 3);
+    for px in ci.pixels() {
+        rgb.push(px.r());
+        rgb.push(px.g());
+        rgb.push(px.b());
+    }
+    RgbImage::from_raw(w, h, rgb).map(DynamicImage::ImageRgb8)
+}
+
+/// Fast raw-`rgb24` video thumbnail + duration extraction via `scrub_preview` builder.
+pub fn make_video_thumbnail_with_duration(
+    path: &Path,
+    size: u32,
+) -> Result<(ColorImage, Option<f64>), String> {
     if !ffmpeg::available() {
         return Err("FFmpeg unavailable".into());
     }
-    let run = |seek: Option<&str>| -> Result<DynamicImage, String> {
-        let mut cmd = ffmpeg::ffmpeg();
-        if let Some(s) = seek {
-            cmd.args(["-ss", s]);
-        }
-        cmd.arg("-i").arg(path).args(["-frames:v", "1", "-an", "-sn", "-vf"]);
-        cmd.arg(format!(
-            "scale={size}:{size}:force_original_aspect_ratio=decrease:flags=lanczos"
-        ));
-        cmd.args(["-f", "image2pipe", "-vcodec", "png", "-"]);
-        let bytes = ffmpeg::run_capture(cmd).map_err(|e| e.to_string())?;
-        if bytes.is_empty() {
-            return Err("no frame produced".into());
-        }
-        image::load_from_memory(&bytes).map_err(|e| e.to_string())
+    let info = quick_probe_video_for_thumb(path)?;
+    let seek_t = if info.duration > 3.0 {
+        (info.duration * 0.1).clamp(1.0, 5.0)
+    } else if info.duration > 0.5 {
+        0.5
+    } else {
+        0.0
     };
-    run(Some("1")).or_else(|_| run(None))
+    let (ci, _) = decode_preview_image(
+        path,
+        seek_t,
+        size,
+        &info,
+        false,
+        ProcessPriority::BelowNormal,
+        info.is_hdr,
+        Duration::from_secs(4),
+    )
+    .or_else(|_| {
+        decode_preview_image(
+            path,
+            0.0,
+            size,
+            &info,
+            false,
+            ProcessPriority::BelowNormal,
+            false,
+            Duration::from_secs(4),
+        )
+    })?;
+    let dur = (info.duration.is_finite() && info.duration > 0.0).then_some(info.duration);
+    Ok((ci, dur))
+}
+
+/// Generates a video thumbnail via fast raw `rgb24` keyframe seek.
+pub fn make_video_thumbnail(path: &Path, size: u32) -> Result<DynamicImage, String> {
+    let (ci, _) = make_video_thumbnail_with_duration(path, size)?;
+    color_image_to_dynamic(ci).ok_or_else(|| "failed to build DynamicImage".into())
 }
 
 struct ThumbResult {
     path: PathBuf,
     texture: Option<TextureHandle>,
+    duration: Option<f64>,
 }
 
 struct Entry {
@@ -146,6 +207,7 @@ pub struct ThumbnailManager {
     video_queue: Arc<JobQueue>,
     rx: Receiver<ThumbResult>,
     cache: HashMap<PathBuf, Entry>,
+    durations: HashMap<PathBuf, f64>,
     pending: HashSet<PathBuf>,
     failed: HashSet<PathBuf>,
     frame: u64,
@@ -168,22 +230,37 @@ fn spawn_workers(
             .name(format!("fuw-thumb-{name}-{i}"))
             .spawn(move || {
                 while let Some(job) = queue.pop() {
-                    let img = match kind {
-                        MediaKind::Image => make_image_thumbnail(&job.path, THUMB_SIZE),
-                        MediaKind::Video => make_video_thumbnail(&job.path, THUMB_SIZE),
+                    let (texture, duration) = match kind {
+                        MediaKind::Image => {
+                            let tex = make_image_thumbnail(&job.path, THUMB_SIZE).ok().map(|img| {
+                                let rgba = img.to_rgba8();
+                                ctx.load_texture(
+                                    format!("thumb:{}", job.path.display()),
+                                    to_color_image(&rgba),
+                                    TextureOptions::LINEAR,
+                                )
+                            });
+                            (tex, None)
+                        }
+                        MediaKind::Video => {
+                            match make_video_thumbnail_with_duration(&job.path, THUMB_SIZE) {
+                                Ok((ci, dur)) => {
+                                    let tex = ctx.load_texture(
+                                        format!("thumb:{}", job.path.display()),
+                                        ci,
+                                        TextureOptions::LINEAR,
+                                    );
+                                    (Some(tex), dur)
+                                }
+                                Err(_) => (None, None),
+                            }
+                        }
                     };
-                    let texture = img.ok().map(|img| {
-                        let rgba = img.to_rgba8();
-                        ctx.load_texture(
-                            format!("thumb:{}", job.path.display()),
-                            to_color_image(&rgba),
-                            TextureOptions::LINEAR,
-                        )
-                    });
                     if tx
                         .send(ThumbResult {
                             path: job.path,
                             texture,
+                            duration,
                         })
                         .is_err()
                     {
@@ -208,6 +285,7 @@ impl ThumbnailManager {
             video_queue,
             rx,
             cache: HashMap::new(),
+            durations: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
             frame: 0,
@@ -220,6 +298,9 @@ impl ThumbnailManager {
         self.frame += 1;
         while let Ok(res) = self.rx.try_recv() {
             self.pending.remove(&res.path);
+            if let Some(dur) = res.duration {
+                self.durations.insert(res.path.clone(), dur);
+            }
             match res.texture {
                 Some(texture) => {
                     self.cache.insert(
@@ -253,7 +334,7 @@ impl ThumbnailManager {
         let mut entries: Vec<(u64, PathBuf)> = self
             .cache
             .iter()
-            .filter(|(_, e)| e.last_used + 2 < self.frame) // never evict visible ones
+            .filter(|(_, e)| e.last_used + 2 < self.frame)
             .map(|(p, e)| (e.last_used, p.clone()))
             .collect();
         entries.sort_by_key(|(t, _)| *t);
@@ -289,12 +370,25 @@ impl ThumbnailManager {
         None
     }
 
+    /// Returns the cached duration in seconds if already probed for this video.
+    pub fn duration(&self, path: &Path) -> Option<f64> {
+        self.durations.get(path).copied()
+    }
+
+    /// Allows updating known duration (e.g., when a video is opened in the player).
+    pub fn set_duration(&mut self, path: &Path, duration: f64) {
+        if duration.is_finite() && duration > 0.0 {
+            self.durations.insert(path.to_path_buf(), duration);
+        }
+    }
+
     pub fn has_failed(&self, path: &Path) -> bool {
         self.failed.contains(path)
     }
 
     pub fn forget(&mut self, path: &Path) {
         self.cache.remove(path);
+        self.durations.remove(path);
         self.failed.remove(path);
     }
 
@@ -302,6 +396,7 @@ impl ThumbnailManager {
         self.image_queue.prune(u64::MAX);
         self.video_queue.prune(u64::MAX);
         self.cache.clear();
+        self.durations.clear();
         self.pending.clear();
         self.failed.clear();
     }
