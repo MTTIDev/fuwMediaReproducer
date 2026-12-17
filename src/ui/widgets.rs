@@ -260,6 +260,15 @@ pub fn segmented_control<T: Copy + PartialEq>(
     changed
 }
 
+/// Measures exact pixel width required for a `keycap` with `text`.
+pub fn keycap_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = theme::font_mono(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, theme::palette().text_hi);
+    (galley.size().x + 14.0).max(26.0)
+}
+
 /// Keyboard keycap chip for shortcut hints and Settings.
 pub fn keycap(ui: &mut egui::Ui, text: &str) {
     let p = theme::palette();
@@ -347,16 +356,18 @@ pub fn paint_ai_gradient_bar(painter: &Painter, rect: Rect, frac: f32) {
 pub fn section_card(ui: &mut egui::Ui, heading: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let p = theme::palette();
     theme::card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if !heading.is_empty() {
-            ui.label(
-                RichText::new(heading)
-                    .font(theme::font_semibold(13.5))
-                    .color(p.text_hi),
-            );
-            ui.add_space(10.0);
-        }
-        add_contents(ui);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            if !heading.is_empty() {
+                ui.label(
+                    RichText::new(heading)
+                        .font(theme::font_semibold(13.5))
+                        .color(p.text_hi),
+                );
+                ui.add_space(10.0);
+            }
+            add_contents(ui);
+        });
     });
 }
 
@@ -373,6 +384,7 @@ pub fn row_divider(ui: &mut egui::Ui) {
 }
 
 /// Responsive inline setting row: wrapped text left, compact control aligned right.
+/// Automatically falls back to `setting_row_stacked` if width is too tight for both.
 pub fn setting_row_inline(
     ui: &mut egui::Ui,
     title: &str,
@@ -380,11 +392,17 @@ pub fn setting_row_inline(
     right_reserve_w: f32,
     right_ctrl: impl FnOnce(&mut egui::Ui),
 ) {
+    let avail_w = ui.available_width();
+    if avail_w < right_reserve_w + 145.0 {
+        setting_row_stacked(ui, title, caption, right_ctrl);
+        return;
+    }
+
     let p = theme::palette();
     ui.horizontal(|ui| {
-        let total_w = ui.available_width();
-        let left_w = (total_w - right_reserve_w - 14.0).max(150.0);
-        ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let left_w = (avail_w - right_reserve_w - 12.0).max(120.0);
+        let left_resp = ui.vertical(|ui| {
             ui.set_width(left_w);
             ui.add(
                 egui::Label::new(
@@ -406,7 +424,12 @@ pub fn setting_row_inline(
                 );
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right_ctrl);
+        let row_h = left_resp.response.rect.height().max(30.0);
+        ui.allocate_ui_with_layout(
+            vec2(right_reserve_w, row_h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            right_ctrl,
+        );
     });
 }
 
@@ -419,6 +442,7 @@ pub fn setting_row_stacked(
 ) {
     let p = theme::palette();
     ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
         ui.add(
             egui::Label::new(
                 RichText::new(title)

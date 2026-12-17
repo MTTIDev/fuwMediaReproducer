@@ -684,6 +684,94 @@ pub enum Icon {
     Grip,
 }
 
+impl Icon {
+    pub const ALL: [Icon; 48] = [
+        Icon::Logo,
+        Icon::Play,
+        Icon::Pause,
+        Icon::Rewind,
+        Icon::Forward,
+        Icon::FramePrev,
+        Icon::FrameNext,
+        Icon::Loop,
+        Icon::VolumeMute,
+        Icon::VolumeLow,
+        Icon::VolumeMid,
+        Icon::VolumeHigh,
+        Icon::Enhance,
+        Icon::Reconstruct,
+        Icon::Compare,
+        Icon::Fullscreen,
+        Icon::ExitFullscreen,
+        Icon::Settings,
+        Icon::Info,
+        Icon::Viewer,
+        Icon::Gallery,
+        Icon::Filmstrip,
+        Icon::Folder,
+        Icon::File,
+        Icon::ZoomIn,
+        Icon::ZoomOut,
+        Icon::ZoomFit,
+        Icon::ZoomOneToOne,
+        Icon::RotateCw,
+        Icon::RotateCcw,
+        Icon::Trash,
+        Icon::Search,
+        Icon::Close,
+        Icon::Download,
+        Icon::Check,
+        Icon::More,
+        Icon::ChevronDown,
+        Icon::ChevronLeft,
+        Icon::ChevronRight,
+        Icon::Filter,
+        Icon::Slideshow,
+        Icon::Copy,
+        Icon::Save,
+        Icon::Keyboard,
+        Icon::Shield,
+        Icon::Sun,
+        Icon::Moon,
+        Icon::Grip,
+    ];
+}
+
+/// Returns `(outer_arc, inner_arc)` for a clean Lucide-style crescent moon centered in `rect`.
+pub fn moon_crescent_arcs(rect: Rect) -> (Vec<Pos2>, Vec<Pos2>) {
+    let side = rect.width().min(rect.height());
+    let s = side / 24.0;
+    let org = rect.center() - vec2(side * 0.5, side * 0.5);
+    let p = |x: f32, y: f32| -> Pos2 { pos2(org.x + x * s, org.y + y * s) };
+
+    let outer = arc_points(
+        p(12.0, 12.0),
+        8.4 * s,
+        0.0,
+        1.5 * std::f32::consts::PI,
+        24,
+    );
+    let inner = arc_points(
+        p(16.2, 7.8),
+        (8.4 * std::f32::consts::FRAC_1_SQRT_2) * s,
+        1.25 * std::f32::consts::PI,
+        0.25 * std::f32::consts::PI,
+        16,
+    );
+    (outer, inner)
+}
+
+/// Returns a closed, non-self-intersecting crescent contour polygon for `Icon::Moon`.
+pub fn moon_crescent_polygon(rect: Rect) -> Vec<Pos2> {
+    let (outer, inner) = moon_crescent_arcs(rect);
+    let mut pts = Vec::with_capacity(outer.len() + inner.len());
+    pts.extend(outer);
+    if inner.len() > 2 {
+        pts.extend_from_slice(&inner[1..inner.len() - 1]);
+    }
+    pts
+}
+
 fn arc_points(center: Pos2, radius: f32, a0: f32, a1: f32, steps: usize) -> Vec<Pos2> {
     let n = steps.max(4);
     (0..=n)
@@ -1153,12 +1241,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Moon => {
-            let outer = arc_points(p(12.0, 12.0), 7.6 * s, -0.55, 4.05, 16);
-            let inner = arc_points(p(15.2, 9.0), 5.6 * s, 2.35, -0.75, 12);
-            let mut pts = Vec::with_capacity(outer.len() + inner.len());
-            pts.extend(outer);
-            pts.extend(inner);
-            stroke_poly_cap(painter, &pts, w, color, true);
+            let (outer, inner) = moon_crescent_arcs(rect);
+            let stroke = Stroke::new(w, color);
+            let tip_a = outer[0];
+            let tip_b = *outer.last().unwrap();
+            painter.add(Shape::line(outer, stroke));
+            painter.add(Shape::line(inner, stroke));
+            let r = w * 0.48;
+            painter.circle_filled(tip_a, r, color);
+            painter.circle_filled(tip_b, r, color);
         }
         Icon::Grip => {
             let r = (1.35 * s).max(1.1);

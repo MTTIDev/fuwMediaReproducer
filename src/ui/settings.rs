@@ -1,8 +1,8 @@
 //! Modern two-pane `egui::Modal` Settings dialog and Delete confirmation modal.
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Modal, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Margin, Modal,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, UiBuilder,
 };
 
 use crate::i18n::{Language, Texts};
@@ -10,10 +10,20 @@ use crate::media::MediaItem;
 use crate::settings::{AppSettings, StoryboardDensity, ThemeMode, VideoEnhanceMode};
 use crate::theme::{self, DARK_PALETTE, LIGHT_PALETTE, Icon};
 use crate::ui::widgets::{
-    icon_button, keycap, mono_badge, row_divider, section_card, segmented_control,
+    icon_button, keycap, keycap_width, mono_badge, row_divider, section_card, segmented_control,
     setting_row_inline, setting_row_stacked, studio_slider, toggle_switch,
 };
 use crate::ui::SettingsTab;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsLayoutMetrics {
+    pub modal_rect: Rect,
+    pub header_rect: Rect,
+    pub sidebar_rect: Rect,
+    pub right_rect: Rect,
+    pub tab_rects: [Rect; 5],
+    pub content_rect: Rect,
+}
 
 #[derive(Default)]
 pub struct SettingsActions {
@@ -23,6 +33,7 @@ pub struct SettingsActions {
     pub theme_changed: bool,
     pub reset_hud_positions: bool,
     pub set_language: Option<Language>,
+    pub layout: Option<SettingsLayoutMetrics>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -41,170 +52,202 @@ pub fn render_settings_modal(
 
     let p = theme::palette();
     let screen = ctx.viewport_rect();
-    let modal_w = (screen.width() - 48.0).clamp(580.0, 820.0);
-    let modal_h = (screen.height() - 56.0).clamp(420.0, 580.0);
+    let max_w = (screen.width() - 40.0).max(400.0);
+    let modal_w = (screen.width() - 48.0).clamp(560.0_f32.min(max_w), 820.0_f32.min(max_w));
+    let max_h = (screen.height() - 40.0).max(320.0);
+    let modal_h = (screen.height() - 56.0).clamp(400.0_f32.min(max_h), 580.0_f32.min(max_h));
 
     let m_resp = Modal::new(Id::unique("studio_settings_modal"))
         .backdrop_color(p.backdrop)
         .frame(theme::modal_frame())
         .show(ctx, |ui| {
-            ui.set_width(modal_w);
-            ui.set_height(modal_h);
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (modal_rect, _) = ui.allocate_exact_size(vec2(modal_w, modal_h), Sense::hover());
+            let ppp = ctx.pixels_per_point();
 
-            // Header bar (52 px)
-            let hdr_h = 52.0;
-            let hdr_resp = egui::Frame::new()
-                .fill(p.surface_1)
-                .corner_radius(CornerRadius {
-                    nw: theme::R_MODAL,
-                    ne: theme::R_MODAL,
-                    sw: 0,
-                    se: 0,
-                })
-                .inner_margin(Margin::symmetric(20, 10))
-                .show(ui, |ui| {
-                    ui.set_width((modal_w - 40.0).max(200.0));
-                    ui.set_min_height(32.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        let (badge_r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(badge_r, CornerRadius::same(8), p.accent_tint);
-                        theme::paint_icon(
-                            ui.painter(),
-                            badge_r.shrink(6.0),
-                            Icon::Settings,
-                            if p.is_dark { p.accent_hover } else { p.accent },
-                        );
-                        ui.label(
-                            RichText::new(t.settings_modal_title)
-                                .font(theme::font_semibold(16.0))
-                                .color(p.text_hi),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(ui, Icon::Close, t.discard_btn, false).clicked() {
-                                act.close = true;
-                            }
-                        });
-                    });
-                });
-            theme::paint_bottom_hairline(
-                ui.painter(),
-                hdr_resp.response.rect,
-                ctx.pixels_per_point(),
+            let hdr_h = 52.0_f32;
+            let sidebar_w = if modal_w < 650.0 { 176.0_f32 } else { 204.0_f32 };
+            let hdr_rect = Rect::from_min_size(modal_rect.min, vec2(modal_w, hdr_h));
+            let body_rect =
+                Rect::from_min_max(pos2(modal_rect.left(), modal_rect.top() + hdr_h), modal_rect.max);
+            let sidebar_rect =
+                Rect::from_min_size(body_rect.min, vec2(sidebar_w, body_rect.height()));
+            let right_rect = Rect::from_min_max(
+                pos2(sidebar_rect.right(), body_rect.top()),
+                body_rect.max,
             );
 
-            // Two-pane body occupying the exact remainder of `modal_h`.
-            let body_h = (modal_h - hdr_h).max(240.0);
-            let sidebar_w = 204.0_f32;
-            let right_w = (modal_w - sidebar_w).max(300.0);
+            // Paint left rail fill inset by 1 px on outer bottom/left edges to keep modal stroke crisp.
+            let sidebar_bg = Rect::from_min_max(
+                pos2(sidebar_rect.left() + 1.0, sidebar_rect.top()),
+                pos2(sidebar_rect.right(), sidebar_rect.bottom() - 1.0),
+            );
+            ui.painter().rect_filled(
+                sidebar_bg,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: theme::R_MODAL.saturating_sub(1),
+                    se: 0,
+                },
+                p.base,
+            );
+            theme::paint_bottom_hairline(
+                ui.painter(),
+                Rect::from_min_max(
+                    pos2(hdr_rect.left() + 1.0, hdr_rect.top()),
+                    pos2(hdr_rect.right() - 1.0, hdr_rect.bottom()),
+                ),
+                ppp,
+            );
+            theme::paint_left_hairline(
+                ui.painter(),
+                Rect::from_min_max(
+                    right_rect.min,
+                    pos2(right_rect.right(), right_rect.bottom() - 1.0),
+                ),
+                ppp,
+            );
 
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-                // Left navigation rail (204 px outer)
-                egui::Frame::new()
-                    .fill(p.base)
-                    .corner_radius(CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: theme::R_MODAL,
-                        se: 0,
-                    })
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(sidebar_w - 24.0);
-                        ui.set_height((body_h - 24.0).max(160.0));
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        let nav_icons = [
-                            Icon::Settings,
-                            Icon::Filmstrip,
-                            Icon::Enhance,
-                            Icon::Keyboard,
-                            Icon::Shield,
-                        ];
-                        for (idx, item_tab) in SettingsTab::ALL.iter().enumerate() {
-                            let active = *tab == *item_tab;
-                            let (r, resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 38.0),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ctx.set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                *tab = *item_tab;
-                            }
-                            if active {
-                                ui.painter().rect(
-                                    r,
-                                    CornerRadius::same(9),
-                                    p.surface_1,
-                                    Stroke::new(1.0, p.hairline),
-                                    StrokeKind::Inside,
-                                );
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(
-                                        pos2(r.left() + 4.0, r.top() + 9.0),
-                                        vec2(3.0, r.height() - 18.0),
-                                    ),
-                                    CornerRadius::same(2),
-                                    p.accent,
-                                );
-                            } else if resp.hovered() {
-                                ui.painter()
-                                    .rect_filled(r, CornerRadius::same(9), p.hover);
-                            }
-                            let fg = if active || resp.hovered() {
-                                p.text_hi
-                            } else {
-                                p.text_mid
-                            };
-                            let icon_fg = if active { p.accent } else { fg };
-                            let ir = Rect::from_center_size(
-                                pos2(r.left() + 20.0, r.center().y),
-                                vec2(16.0, 16.0),
-                            );
-                            theme::paint_icon(ui.painter(), ir, nav_icons[idx], icon_fg);
-                            ui.painter().text(
-                                pos2(r.left() + 38.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                t.settings_tabs[idx],
-                                if active {
-                                    theme::font_semibold(13.0)
-                                } else {
-                                    theme::font_medium(12.5)
-                                },
-                                fg,
-                            );
+            // Header bar (locked to hdr_rect)
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(hdr_rect.shrink2(vec2(20.0, 10.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (badge_r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge_r, CornerRadius::same(8), p.accent_tint);
+                    theme::paint_icon(
+                        ui.painter(),
+                        badge_r.shrink(6.0),
+                        Icon::Settings,
+                        if p.is_dark { p.accent_hover } else { p.accent },
+                    );
+                    ui.label(
+                        RichText::new(t.settings_modal_title)
+                            .font(theme::font_semibold(16.0))
+                            .color(p.text_hi),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, t.discard_btn, false).clicked() {
+                            act.close = true;
                         }
                     });
+                },
+            );
 
-                // Right scrollable pane
-                let right_resp = egui::Frame::new()
-                    .fill(p.surface_1)
-                    .corner_radius(CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 0,
-                        se: theme::R_MODAL,
-                    })
-                    .inner_margin(Margin::symmetric(24, 20))
-                    .show(ui, |ui| {
-                        ui.set_width((right_w - 48.0).max(260.0));
-                        ui.set_height((body_h - 40.0).max(160.0));
-                        ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+            // Left navigation rail (strictly vertical inside sidebar_rect)
+            let mut tab_rects = [Rect::NOTHING; 5];
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(sidebar_rect.shrink(12.0))
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(sidebar_rect);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    let nav_icons = [
+                        Icon::Settings,
+                        Icon::Filmstrip,
+                        Icon::Enhance,
+                        Icon::Keyboard,
+                        Icon::Shield,
+                    ];
+                    for (idx, item_tab) in SettingsTab::ALL.iter().enumerate() {
+                        let active = *tab == *item_tab;
+                        let (r, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 38.0),
+                            Sense::click(),
+                        );
+                        tab_rects[idx] = r;
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            *tab = *item_tab;
+                        }
+                        if active {
+                            ui.painter().rect(
+                                r,
+                                CornerRadius::same(9),
+                                p.surface_1,
+                                Stroke::new(1.0, p.hairline),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(
+                                    pos2(r.left() + 4.0, r.top() + 9.0),
+                                    vec2(3.0, r.height() - 18.0),
+                                ),
+                                CornerRadius::same(2),
+                                p.accent,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(9), p.hover);
+                        }
+                        let fg = if active || resp.hovered() {
+                            p.text_hi
+                        } else {
+                            p.text_mid
+                        };
+                        let icon_fg = if active { p.accent } else { fg };
+                        let ir = Rect::from_center_size(
+                            pos2(r.left() + 20.0, r.center().y),
+                            vec2(16.0, 16.0),
+                        );
+                        theme::paint_icon(ui.painter(), ir, nav_icons[idx], icon_fg);
+                        ui.painter().text(
+                            pos2(r.left() + 38.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            t.settings_tabs[idx],
+                            if active {
+                                theme::font_semibold(13.0)
+                            } else {
+                                theme::font_medium(12.5)
+                            },
+                            fg,
+                        );
+                    }
+                },
+            );
+
+            // Right scrollable pane (strictly vertical inside right_inner)
+            let mut content_rect = Rect::NOTHING;
+            let right_inner = Rect::from_min_max(
+                pos2(right_rect.left() + 24.0, right_rect.top() + 18.0),
+                pos2(right_rect.right() - 20.0, right_rect.bottom() - 16.0),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(right_inner)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(right_rect);
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    let scroll_inner_w = (right_inner.width() - 8.0).max(200.0);
+                    ScrollArea::vertical()
+                        .id_salt(("settings_tab_scroll", tab.index()))
+                        .auto_shrink([false, false])
+                        .max_width(right_inner.width())
+                        .max_height(right_inner.height())
+                        .show(ui, |ui| {
+                            let inner_resp = ui.vertical(|ui| {
+                                ui.set_width(scroll_inner_w);
                                 render_tab_body(ui, *tab, lang, t, settings, &mut act);
                             });
-                    });
-                theme::paint_left_hairline(
-                    ui.painter(),
-                    right_resp.response.rect,
-                    ctx.pixels_per_point(),
-                );
+                            content_rect = inner_resp.response.rect;
+                        });
+                },
+            );
+
+            act.layout = Some(SettingsLayoutMetrics {
+                modal_rect,
+                header_rect: hdr_rect,
+                sidebar_rect,
+                right_rect,
+                tab_rects,
+                content_rect,
             });
         });
 
@@ -366,7 +409,8 @@ fn render_tab_body(
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     let gap = 12.0;
-                    let card_w = ((ui.available_width() - gap) * 0.5).max(120.0);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let card_w = ((ui.available_width() - gap) * 0.5).floor().max(110.0);
                     if render_theme_card(
                         ui,
                         card_w,
@@ -379,7 +423,6 @@ fn render_tab_body(
                         act.settings_changed = true;
                         act.theme_changed = true;
                     }
-                    ui.add_space(gap);
                     if render_theme_card(
                         ui,
                         card_w,
@@ -401,7 +444,7 @@ fn render_tab_body(
                     ui,
                     t.settings_language_heading,
                     t.language_desc,
-                    155.0,
+                    162.0,
                     |ui| {
                         let mut l = lang;
                         if segmented_control(
@@ -415,7 +458,7 @@ fn render_tab_body(
                     },
                 );
                 row_divider(ui);
-                setting_row_inline(ui, t.reset_bars_label, t.reset_bars_desc, 120.0, |ui| {
+                setting_row_inline(ui, t.reset_bars_label, t.reset_bars_desc, 124.0, |ui| {
                     let btn = ui.add(
                         egui::Button::new(
                             RichText::new(t.reset_bars_btn)
@@ -506,8 +549,12 @@ fn render_tab_body(
             });
         }
         SettingsTab::VideoEnhance => {
-            section_card(ui, t.settings_video_heading, |ui| {
-                setting_row_inline(ui, t.settings_video_heading, "", 165.0, |ui| {
+            let desc = match settings.video_enhance_mode {
+                VideoEnhanceMode::Off => t.option_video_off_desc,
+                VideoEnhanceMode::GpuRestore => t.video_gpu_desc,
+            };
+            section_card(ui, "", |ui| {
+                setting_row_inline(ui, t.settings_video_heading, desc, 204.0, |ui| {
                     if segmented_control(
                         ui,
                         "set_vid_mode",
@@ -520,19 +567,6 @@ fn render_tab_body(
                         act.settings_changed = true;
                     }
                 });
-                ui.add_space(6.0);
-                let desc = match settings.video_enhance_mode {
-                    VideoEnhanceMode::Off => t.option_video_off_desc,
-                    VideoEnhanceMode::GpuRestore => t.video_gpu_desc,
-                };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(desc)
-                            .font(egui::FontId::proportional(12.0))
-                            .color(p.text_mid),
-                    )
-                    .wrap(),
-                );
 
                 if settings.video_enhance_mode == VideoEnhanceMode::GpuRestore {
                     row_divider(ui);
@@ -555,8 +589,11 @@ fn render_tab_body(
         }
         SettingsTab::Shortcuts => {
             section_card(ui, "", |ui| {
+                let row_w = ui.available_width();
+                let inner_w = (row_w - 16.0).max(160.0);
                 for (i, (k, d)) in t.shortcuts.iter().enumerate() {
-                    let row_w = ui.available_width();
+                    let kw = keycap_width(ui, k);
+                    let desc_w = (inner_w - kw - 12.0).max(100.0);
                     let row_bg = if i % 2 == 1 {
                         p.surface_2
                     } else {
@@ -567,17 +604,26 @@ fn render_tab_body(
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
-                            ui.set_width((row_w - 16.0).max(160.0));
+                            ui.set_width(inner_w);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(*d).color(p.text_hi));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                let left_resp = ui.vertical(|ui| {
+                                    ui.set_width(desc_w);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(*d).color(p.text_hi)).wrap(),
+                                    );
+                                });
+                                let row_h = left_resp.response.rect.height().max(22.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(kw, row_h),
+                                    Layout::right_to_left(Align::Center),
                                     |ui| {
                                         keycap(ui, k);
                                     },
                                 );
                             });
                         });
+                    ui.add_space(2.0);
                 }
             });
         }
@@ -593,27 +639,31 @@ fn render_tab_body(
                 );
                 row_divider(ui);
                 for badge in t.privacy_badges {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                         theme::paint_icon(ui.painter(), ir, Icon::Check, p.success);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(badge)
-                                    .font(egui::FontId::proportional(12.0))
-                                    .color(p.text_mid),
-                            )
-                            .wrap(),
-                        );
+                        ui.vertical(|ui| {
+                            ui.set_width(ui.available_width().max(120.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(badge)
+                                        .font(egui::FontId::proportional(12.0))
+                                        .color(p.text_mid),
+                                )
+                                .wrap(),
+                            );
+                        });
                     });
                     ui.add_space(4.0);
                 }
                 ui.add_space(8.0);
-                mono_badge(
-                    ui,
-                    "fuwMediaReproducer · OpenGL 3.3 · FFmpeg · Media Foundation",
-                    p.surface_2,
-                    p.text_mid,
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for tag in ["fuwMediaReproducer", "OpenGL 3.3", "FFmpeg", "Media Foundation"] {
+                        mono_badge(ui, tag, p.surface_2, p.text_mid);
+                    }
+                });
             });
         }
     }
