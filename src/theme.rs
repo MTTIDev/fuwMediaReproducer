@@ -342,6 +342,42 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     apply_visuals(ctx, mode);
 }
 
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon/app_icon_256.png");
+
+/// Decodes the embedded Crystal Shutter `256x256` RGBA app icon for the OS window/taskbar.
+pub fn window_icon_data() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// Returns the cached GPU texture handle for the embedded Crystal Shutter app icon.
+pub fn app_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("fuw_crystal_shutter_icon_tex");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(cached);
+    }
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img);
+    let handle = ctx.load_texture("fuw_app_icon", ci, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    Some(handle)
+}
+
+/// Paints the Crystal Shutter app icon cleanly into `rect`, falling back to `Icon::Logo`.
+pub fn paint_app_icon(ui: &egui::Ui, rect: Rect) {
+    if let Some(tex) = app_icon_texture(ui.ctx()) {
+        egui::Image::from_texture((tex.id(), tex.resolution_vec2())).paint_at(ui, rect);
+    } else {
+        paint_icon(ui.painter(), rect, Icon::Logo, palette().accent);
+    }
+}
+
 /// Switches live between Dark and Light studio palettes without reloading fonts.
 pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode) {
     ACTIVE_THEME.store(if mode == ThemeMode::Light { 1 } else { 0 }, Ordering::Relaxed);

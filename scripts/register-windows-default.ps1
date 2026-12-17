@@ -178,7 +178,7 @@ $shortcut.Save()
 $uninstallKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer"
 $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScriptDst`""
 Set-RegString $uninstallKey "DisplayName" "fuwMediaReproducer"
-Set-RegString $uninstallKey "DisplayVersion" "0.1.0"
+Set-RegString $uninstallKey "DisplayVersion" "1.0.0"
 Set-RegString $uninstallKey "Publisher" "Mario Onetti"
 Set-RegString $uninstallKey "DisplayIcon" $installExe
 Set-RegString $uninstallKey "InstallLocation" $installDir

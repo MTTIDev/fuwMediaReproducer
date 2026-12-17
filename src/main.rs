@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::bounded;
@@ -9,12 +10,35 @@ use fuw_media_reproducer::app::{EarlyLaunch, FuwApp};
 use fuw_media_reproducer::ffmpeg;
 use fuw_media_reproducer::image_loader;
 use fuw_media_reproducer::media::{self, MediaKind};
+use fuw_media_reproducer::theme;
 use fuw_media_reproducer::video_player;
+use fuw_media_reproducer::win_install;
 use fuw_media_reproducer::win_job;
 
 fn main() -> eframe::Result<()> {
+    let mut initial_path: Option<PathBuf> = None;
+    let mut force_setup = false;
+    let mut do_uninstall = false;
+
+    for arg in std::env::args_os().skip(1) {
+        let s = arg.to_string_lossy();
+        if s.eq_ignore_ascii_case("--uninstall") {
+            do_uninstall = true;
+        } else if s.eq_ignore_ascii_case("--setup") {
+            force_setup = true;
+        } else if s.eq_ignore_ascii_case("--silent") {
+            // Accepted for automated uninstall invocations.
+        } else if initial_path.is_none() {
+            initial_path = Some(PathBuf::from(arg));
+        }
+    }
+
+    if do_uninstall {
+        let _ = win_install::uninstall_from_windows();
+        return Ok(());
+    }
+
     win_job::init_job_object();
-    let initial_path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
 
     // Kick off file decode / probe + audio sink init BEFORE OpenGL window creation.
     let early = match &initial_path {
@@ -61,19 +85,23 @@ fn main() -> eframe::Result<()> {
         _ => EarlyLaunch::None,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("fuwMediaReproducer")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = theme::window_icon_data() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("fuwMediaReproducer")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
 
     let res = eframe::run_native(
         "fuwMediaReproducer",
         options,
-        Box::new(move |cc| Ok(Box::new(FuwApp::new(cc, initial_path, early)))),
+        Box::new(move |cc| Ok(Box::new(FuwApp::new(cc, initial_path, early, force_setup)))),
     );
 
     ffmpeg::kill_all();

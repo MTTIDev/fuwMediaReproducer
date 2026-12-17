@@ -123,6 +123,7 @@ pub struct AppSettings {
     pub image_hud_pos: Option<[f32; 2]>,
 
     pub skip_delete_confirm: bool,
+    pub default_app_prompt_dismissed: bool,
 }
 
 impl Default for AppSettings {
@@ -140,6 +141,7 @@ impl Default for AppSettings {
             image_hud_pos: None,
 
             skip_delete_confirm: false,
+            default_app_prompt_dismissed: false,
         }
     }
 }
@@ -171,6 +173,7 @@ impl AppSettings {
             "video_hud_pos": s.video_hud_pos,
             "image_hud_pos": s.image_hud_pos,
             "skip_delete_confirm": s.skip_delete_confirm,
+            "default_app_prompt_dismissed": s.default_app_prompt_dismissed,
         });
         serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
     }
@@ -202,6 +205,12 @@ impl AppSettings {
         s.image_hud_pos = parse_norm_pos(val.get("image_hud_pos"));
         if let Some(sk) = val.get("skip_delete_confirm").and_then(|v| v.as_bool()) {
             s.skip_delete_confirm = sk;
+        }
+        if let Some(dp) = val
+            .get("default_app_prompt_dismissed")
+            .and_then(|v| v.as_bool())
+        {
+            s.default_app_prompt_dismissed = dp;
         }
         s.sanitized()
     }
@@ -259,6 +268,7 @@ mod tests {
         assert_eq!(def.video_hud_pos, None);
         assert_eq!(def.image_hud_pos, None);
         assert!(!def.skip_delete_confirm);
+        assert!(!def.default_app_prompt_dismissed);
 
         let custom = AppSettings {
             theme_mode: ThemeMode::Light,
@@ -270,6 +280,7 @@ mod tests {
             video_hud_pos: Some([0.25, 0.85]),
             image_hud_pos: Some([0.90, 0.15]),
             skip_delete_confirm: true,
+            default_app_prompt_dismissed: true,
         };
         let parsed = AppSettings::from_json_str(&custom.to_json_string());
         assert_eq!(parsed, custom);

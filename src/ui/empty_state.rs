@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use crate::i18n::Texts;
-use crate::theme::{self, Icon};
+use crate::theme;
 use crate::ui::widgets::keycap;
 
 pub struct EmptyStateActions {
@@ -55,24 +55,14 @@ pub fn render_empty_state(
                 ui.vertical_centered(|ui| {
                     ui.add_space(34.0);
 
-                    // Soft radial accent glow behind a 72 px studio icon badge.
+                    // Soft radial accent glow behind our 72 px Crystal Shutter app emblem.
                     let (mark_r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
                     ui.painter().circle_filled(
                         mark_r.center(),
                         46.0,
-                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 20),
+                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 24),
                     );
-                    ui.painter().rect_filled(
-                        mark_r,
-                        CornerRadius::same(18),
-                        p.surface_2,
-                    );
-                    theme::paint_icon(
-                        ui.painter(),
-                        mark_r.shrink(18.0),
-                        Icon::Slideshow,
-                        p.accent_hover,
-                    );
+                    theme::paint_app_icon(ui, mark_r);
 
                     ui.add_space(18.0);
                     if scanning {

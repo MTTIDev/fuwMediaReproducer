@@ -77,8 +77,8 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
         ui.set_clip_rect(left_rect);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let (logo_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            theme::paint_icon(ui.painter(), logo_r, Icon::Logo, p.accent);
+            let (logo_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            theme::paint_app_icon(ui, logo_r);
 
             if state.total_items > 0 {
                 let counter_txt = format!(

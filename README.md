@@ -41,7 +41,10 @@ Hovering or dragging anywhere along the video seek bar (even across **1-hour+ 4K
 
 ## Key Features & Studio UI
 
-- **44 px Single-Row Top Bar & Auto-Hide Glass HUD**: canvas arrows, virtualized filmstrip (`T`), virtualized gallery grid (`G`), `#N` quick jump (`Ctrl + G`), search (`Ctrl + F`), Details drawer (`I`), bilingual `EN`/`ES` toggle (English by default), and two-pane Settings (`Ctrl + ,`).
+- **Studio Dark & Light Themes**: native Obsidian Dark and Daylight Light palettes (including live Windows 11 DWM titlebar theming and top-bar Sun/Moon switcher).
+- **Movable Floating Bars**: freely drag the Video HUD or Image Toolbar anywhere on canvas (`Double-click` grip or reset in Settings); scrub previews flip automatically when top-docked.
+- **Direct Canvas Fine Scrubbing**: press, hold, and drag gently anywhere on a video frame (`Shift` for `0.25x` ultra-slow precision) for real-time millisecond previews (`m:ss.mmm`) right on canvas.
+- **44 px Single-Row Top Bar & Two-Pane Settings**: canvas arrows, virtualized filmstrip (`T`), virtualized gallery grid (`G`), `#N` quick jump (`Ctrl + G`), search (`Ctrl + F`), Details drawer (`I`), bilingual `EN`/`ES` interface, and **built-in 1-click Windows Default Viewer setup popup**.
 - **Unified Zoom, Pan & Rotation**: cursor-anchored mouse-wheel zoom, click-drag pan, double-click toggle (`Fit` / `200%`), exact `1:1` pixels (`1`), and non-destructive `90°` rotation (`R` / `Shift + R`).
 - **Diagnostics (`F12`)**: lightweight overlay showing live scrub engine (`MF` / `FFmpeg`), latency `p50`, storyboard fill, queue health, and live process RAM (`WS / Private MB`).
 
@@ -69,9 +72,12 @@ cargo test --release --test scrub_bench -- --ignored --nocapture
 .\target\release\fuwMediaReproducer.exe "C:\path\to\your\media"
 ```
 
-## Set as Default App on Windows 11
+## Quick Install & Set as Default App on Windows 11/10
 
-To install `fuwMediaReproducer.exe` into `%LOCALAPPDATA%\fuwMediaReproducer`, remove any legacy runtime DLLs, register all 36 supported image & video extensions in `HKCU`, and optionally open Windows 11 **Default apps**:
+1. **Download & Run (`fuwMediaReproducer-v1.0.0-windows-x64.exe`)**: on first launch, **fuwMediaReproducer** automatically presents a one-click **Set as Default Media Viewer** popup — click **Install & Set Default** to copy to `%LOCALAPPDATA%\fuwMediaReproducer`, create a Start Menu shortcut, register all **36 image & video extensions** in `HKCU` (no admin UAC prompt required), and open Windows **Default apps** to confirm in one click. You can re-open this assistant anytime from **Settings → General → Windows default viewer**.
+   *(Tip: pass `--setup` to force the setup prompt or `--uninstall` to unregister cleanly.)*
+
+Or install manually from source via PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\register-windows-default.ps1

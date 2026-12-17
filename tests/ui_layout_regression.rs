@@ -15,6 +15,9 @@ use fuw_media_reproducer::ui::settings::{
     render_delete_modal, render_settings_modal, DeleteConfirmOutcome, SettingsActions,
     SettingsLayoutMetrics,
 };
+use fuw_media_reproducer::ui::setup_modal::{
+    render_setup_modal, SetupModalAction, SetupModalLayoutMetrics, SetupModalState,
+};
 use fuw_media_reproducer::ui::SettingsTab;
 
 static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -631,4 +634,210 @@ fn delete_modal_layout_invariants() {
             }
         }
     }
+}
+
+#[test]
+fn app_icon_decodes_cleanly_with_transparent_corners() {
+    let icon = theme::window_icon_data().expect("embedded Crystal Shutter icon");
+    assert_eq!(icon.width, 256);
+    assert_eq!(icon.height, 256);
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+
+    let alpha_at = |x: usize, y: usize| icon.rgba[(y * 256 + x) * 4 + 3];
+    for (cx, cy) in [(0, 0), (255, 0), (0, 255), (255, 255)] {
+        assert_eq!(
+            alpha_at(cx, cy),
+            0,
+            "corner ({cx}, {cy}) must be pure transparent (alpha=0)"
+        );
+    }
+    assert_eq!(alpha_at(128, 128), 255, "center pixel must be opaque");
+}
+
+#[test]
+fn setup_modal_layout_invariants_all_states_langs_themes_and_sizes() {
+    let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let states = [
+        SetupModalState::Prompt,
+        SetupModalState::Done {
+            formats: 36,
+            auto_defaults: 7,
+        },
+        SetupModalState::Error("Sample registry permission error".to_string()),
+    ];
+
+    for theme_mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for lang in [Language::En, Language::Es] {
+            for size in [[760.0_f32, 480.0], [1280.0, 800.0], [1920.0, 1080.0]] {
+                for state in &states {
+                    let ctx = egui::Context::default();
+                    theme::apply_theme(&ctx, theme_mode);
+                    let t = lang.t();
+                    let mut open = true;
+                    let mut layout: Option<SetupModalLayoutMetrics> = None;
+                    let mut last_shapes = Vec::new();
+
+                    for frame_idx in 0..2 {
+                        let out = ctx.run_ui(
+                            raw_input_for(size, frame_idx as f64 * 0.016, Vec::new()),
+                            |ui| {
+                                egui::CentralPanel::default().show(ui, |_| {});
+                                let res = render_setup_modal(ui.ctx(), &mut open, state, &t);
+                                layout = res.layout;
+                            },
+                        );
+                        last_shapes = take_shapes(out);
+                    }
+
+                    let scope = format!(
+                        "setup/{theme_mode:?}/{lang:?}/{}x{}/{state:?}",
+                        size[0], size[1]
+                    );
+                    let m = layout.unwrap_or_else(|| panic!("[{scope}] missing setup layout"));
+                    assert!(
+                        m.modal_rect.width() <= 502.0,
+                        "[{scope}] setup modal width too wide: {:?}",
+                        m.modal_rect
+                    );
+                    assert!(
+                        m.modal_rect.left() >= 8.0
+                            && m.modal_rect.top() >= 8.0
+                            && m.modal_rect.right() <= size[0] - 8.0
+                            && m.modal_rect.bottom() <= size[1] - 8.0,
+                        "[{scope}] setup modal overflowed viewport {size:?}: {:?}",
+                        m.modal_rect
+                    );
+
+                    if let (Some(pr), Some(sr)) = (m.primary_btn_rect, m.secondary_btn_rect) {
+                        assert!(
+                            m.modal_rect.contains_rect(pr) && m.modal_rect.contains_rect(sr),
+                            "[{scope}] footer button outside modal: primary={pr:?}, secondary={sr:?}"
+                        );
+                        assert!(
+                            !pr.intersects(sr),
+                            "[{scope}] primary & secondary buttons overlap: {pr:?} vs {sr:?}"
+                        );
+                    }
+
+                    let texts = collect_texts(&last_shapes);
+                    let modal_texts: Vec<DrawnText> = texts
+                        .into_iter()
+                        .filter(|dt| m.modal_rect.expand(4.0).intersects(dt.rect))
+                        .collect();
+                    assert!(!modal_texts.is_empty(), "[{scope}] no text rendered in setup modal");
+
+                    for dt in &modal_texts {
+                        assert!(
+                            dt.rect.left() >= m.modal_rect.left() - 2.0
+                                && dt.rect.right() <= m.modal_rect.right() + 2.0,
+                            "[{scope}] setup text {:?} overflowed horizontally: {:?} vs {:?}",
+                            dt.text,
+                            dt.rect,
+                            m.modal_rect
+                        );
+                        if dt.text.chars().count() >= 18 {
+                            assert!(
+                                dt.rect.width() >= 65.0 && dt.rows <= 8,
+                                "[{scope}] collapsed column on {:?}: width={:.1}, rows={}",
+                                dt.text,
+                                dt.rect.width(),
+                                dt.rows
+                            );
+                        }
+                    }
+
+                    assert_no_text_overlap(&modal_texts, &scope);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn setup_modal_interactive_buttons() {
+    let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, ThemeMode::Dark);
+    let t = Language::En.t();
+    let size = [1280.0_f32, 800.0];
+    let mut open = true;
+    let state = SetupModalState::Prompt;
+    let mut layout = None;
+    for i in 0..2 {
+        let out = ctx.run_ui(raw_input_for(size, i as f64 * 0.016, Vec::new()), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+            layout = render_setup_modal(ui.ctx(), &mut open, &state, &t).layout;
+        });
+        let _ = take_shapes(out);
+    }
+    let m = layout.expect("setup layout");
+    let primary_pos = m.primary_btn_rect.expect("primary btn").center();
+    let secondary_pos = m.secondary_btn_rect.expect("secondary btn").center();
+
+    let mut time = 0.05;
+    let mut got_install = false;
+    for evs in [
+        vec![
+            Event::PointerMoved(primary_pos),
+            Event::PointerButton {
+                pos: primary_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        vec![
+            Event::PointerMoved(primary_pos),
+            Event::PointerButton {
+                pos: primary_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    ] {
+        time += 0.016;
+        let out = ctx.run_ui(raw_input_for(size, time, evs), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+            let res = render_setup_modal(ui.ctx(), &mut open, &state, &t);
+            if res.action == SetupModalAction::InstallAndRegister {
+                got_install = true;
+            }
+        });
+        let _ = take_shapes(out);
+    }
+    assert!(got_install, "primary button click should emit InstallAndRegister");
+
+    let mut got_dismiss = false;
+    for evs in [
+        vec![
+            Event::PointerMoved(secondary_pos),
+            Event::PointerButton {
+                pos: secondary_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        vec![
+            Event::PointerMoved(secondary_pos),
+            Event::PointerButton {
+                pos: secondary_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    ] {
+        time += 0.016;
+        let out = ctx.run_ui(raw_input_for(size, time, evs), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+            let res = render_setup_modal(ui.ctx(), &mut open, &state, &t);
+            if res.action == SetupModalAction::Dismiss {
+                got_dismiss = true;
+            }
+        });
+        let _ = take_shapes(out);
+    }
+    assert!(got_dismiss, "secondary button click should emit Dismiss");
 }

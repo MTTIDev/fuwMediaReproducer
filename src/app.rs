@@ -32,11 +32,13 @@ use crate::ui::hud::{self, HudActions, HudState};
 use crate::ui::info_drawer;
 use crate::ui::seek_bar::PreviewCardAnimState;
 use crate::ui::settings::{self, DeleteConfirmOutcome, SettingsActions};
+use crate::ui::setup_modal::{self, SetupModalAction, SetupModalState};
 use crate::ui::toasts::{ToastKind, ToastManager};
 use crate::ui::top_bar::{self, TopBarState};
 use crate::ui::{SettingsTab, ViewMode};
 use crate::video_player::{ColorMatrix, ColorRange, FrameFormat, VideoFrame, VideoInfo, VideoPlayer};
 use crate::viewport::Viewport;
+use crate::win_install;
 use crate::win_job;
 
 pub enum EarlyLaunch {
@@ -74,6 +76,8 @@ pub struct FuwApp {
     show_filmstrip: bool,
     show_info: bool,
     show_settings: bool,
+    show_setup_modal: bool,
+    setup_modal_state: SetupModalState,
     settings_tab: SettingsTab,
     fullscreen: bool,
 
@@ -151,8 +155,11 @@ impl FuwApp {
         cc: &eframe::CreationContext<'_>,
         initial_path: Option<PathBuf>,
         early: EarlyLaunch,
+        force_setup: bool,
     ) -> Self {
         let settings = AppSettings::load();
+        let show_setup_modal =
+            win_install::should_show_first_run_setup(&settings, initial_path.is_some(), force_setup);
         theme::apply_theme(&cc.egui_ctx, settings.theme_mode);
         let pal = theme::palette();
         win_job::init_titlebar(cc, pal.is_dark, pal.base_rgb, pal.text_hi_rgb);
@@ -216,6 +223,8 @@ impl FuwApp {
             show_filmstrip: true,
             show_info: false,
             show_settings: false,
+            show_setup_modal,
+            setup_modal_state: SetupModalState::Prompt,
             settings_tab: SettingsTab::General,
             fullscreen: false,
 
@@ -939,6 +948,14 @@ impl FuwApp {
                 self.pending_delete = None;
                 return;
             }
+            if self.show_setup_modal {
+                self.show_setup_modal = false;
+                if !self.settings.default_app_prompt_dismissed {
+                    self.settings.default_app_prompt_dismissed = true;
+                    self.settings.save();
+                }
+                return;
+            }
             if self.show_settings {
                 self.show_settings = false;
                 return;
@@ -954,6 +971,7 @@ impl FuwApp {
         }
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Comma)) {
+            self.show_setup_modal = false;
             self.show_settings = !self.show_settings;
             return;
         }
@@ -985,7 +1003,11 @@ impl FuwApp {
             return;
         }
 
-        if self.pending_delete.is_some() || self.show_settings || ctx.egui_wants_keyboard_input() {
+        if self.pending_delete.is_some()
+            || self.show_settings
+            || self.show_setup_modal
+            || ctx.egui_wants_keyboard_input()
+        {
             return;
         }
 
@@ -1929,6 +1951,11 @@ impl FuwApp {
             self.toasts
                 .push(self.lang.t().bars_reset_toast, ToastKind::Info);
         }
+        if act.open_default_setup {
+            self.show_settings = false;
+            self.setup_modal_state = SetupModalState::Prompt;
+            self.show_setup_modal = true;
+        }
         if act.settings_changed && !act.theme_changed {
             if self.settings.video_enhance_mode != VideoEnhanceMode::Off {
                 self.filter_mode = FilterMode::SharpLanczos;
@@ -2310,6 +2337,42 @@ impl eframe::App for FuwApp {
             &mut self.settings,
         );
         self.apply_settings_actions(s_act, &ctx);
+
+        // First-Run Default Media Viewer Setup Modal
+        if self.show_setup_modal {
+            let su = setup_modal::render_setup_modal(
+                &ctx,
+                &mut self.show_setup_modal,
+                &self.setup_modal_state,
+                &t,
+            );
+            match su.action {
+                SetupModalAction::None => {}
+                SetupModalAction::InstallAndRegister => {
+                    match win_install::install_and_register_windows(true) {
+                        Ok(rep) => {
+                            self.settings.default_app_prompt_dismissed = true;
+                            self.settings.save();
+                            self.setup_modal_state = SetupModalState::Done {
+                                formats: rep.formats_registered,
+                                auto_defaults: rep.auto_default_count,
+                            };
+                            self.toasts.push(t.setup_toast_ok, ToastKind::Info);
+                        }
+                        Err(err) => {
+                            self.setup_modal_state = SetupModalState::Error(err);
+                        }
+                    }
+                }
+                SetupModalAction::Dismiss | SetupModalAction::CloseDone => {
+                    self.show_setup_modal = false;
+                    if !self.settings.default_app_prompt_dismissed {
+                        self.settings.default_app_prompt_dismissed = true;
+                        self.settings.save();
+                    }
+                }
+            }
+        }
 
         // Delete Confirmation Modal
         if let Some(del_item) = self.pending_delete.clone() {

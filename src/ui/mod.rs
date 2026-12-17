@@ -7,6 +7,7 @@ pub mod hud;
 pub mod info_drawer;
 pub mod seek_bar;
 pub mod settings;
+pub mod setup_modal;
 pub mod toasts;
 pub mod top_bar;
 pub mod widgets;

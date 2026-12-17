@@ -32,6 +32,7 @@ pub struct SettingsActions {
     pub scrub_changed: bool,
     pub theme_changed: bool,
     pub reset_hud_positions: bool,
+    pub open_default_setup: bool,
     pub set_language: Option<Language>,
     pub layout: Option<SettingsLayoutMetrics>,
 }
@@ -485,6 +486,31 @@ fn render_tab_body(
                     |ui| {
                         if toggle_switch(ui, &mut settings.skip_delete_confirm).changed() {
                             act.settings_changed = true;
+                        }
+                    },
+                );
+                row_divider(ui);
+                setting_row_inline(
+                    ui,
+                    t.default_setup_row_label,
+                    t.default_setup_row_desc,
+                    148.0,
+                    |ui| {
+                        let btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(t.default_setup_row_btn)
+                                    .font(theme::font_medium(12.0))
+                                    .color(p.text_hi),
+                            )
+                            .fill(p.surface_2)
+                            .stroke(Stroke::new(1.0, p.hairline_strong))
+                            .corner_radius(CornerRadius::same(theme::R_CTRL)),
+                        );
+                        if btn.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if btn.clicked() {
+                            act.open_default_setup = true;
                         }
                     },
                 );

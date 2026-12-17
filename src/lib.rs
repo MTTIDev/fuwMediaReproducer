@@ -16,4 +16,5 @@ pub mod thumbnails;
 pub mod ui;
 pub mod video_player;
 pub mod viewport;
+pub mod win_install;
 pub mod win_job;
