@@ -733,11 +733,11 @@ impl FuwApp {
     }
 
     fn current_reconstruct_plan(&self, ppp: f32) -> ReconstructPlan {
-        let pisa_ready = self
+        let flux_ready = self
             .ai_upscaler
             .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL);
         let Some(vp) = &self.video_player else {
-            return reconstruct::plan_reconstruction(1280, 720, None, &self.settings, pisa_ready);
+            return reconstruct::plan_reconstruction(1280, 720, None, &self.settings, flux_ready);
         };
         let [fw, fh] = vp.out_dimensions();
         let content = vec2(fw.max(2) as f32, fh.max(2) as f32);
@@ -760,7 +760,7 @@ impl FuwApp {
             fh.max(2),
             zoomed_roi,
             &self.settings,
-            pisa_ready,
+            flux_ready,
         )
     }
 
@@ -1637,26 +1637,28 @@ impl FuwApp {
                     // 1. Progressive reveal while reconstruction runs on paused frame.
                     if reconstruct_busy {
                         if let Some(prog) = self.reconstruct.progress() {
-                            let [rx, ry, rw, rh] = prog.roi;
-                            let sf = (prog.partial.width() as f32 / rw.max(1) as f32).max(1.0);
-                            let ov_quad = self.viewport.sub_quad(
-                                content,
-                                vec2(rx as f32, ry as f32),
-                                vec2((rx + rw) as f32, (ry + rh) as f32),
-                                canvas_rect,
-                                allow_upscale,
-                                ppp,
-                            );
-                            let prog_seq = crate::reconstruct::RECONSTRUCT_SEQ_BIT
-                                | ((prog.done as u64) << 32)
-                                | (frame.seq & 0xFFFF_FFFF);
-                            ai_overlay = Some((
-                                prog_seq,
-                                prog.partial.clone(),
-                                ov_quad,
-                                phys_scale / sf,
-                                None,
-                            ));
+                            if let Some(partial) = &prog.partial {
+                                let [rx, ry, rw, rh] = prog.roi;
+                                let sf = (partial.width() as f32 / rw.max(1) as f32).max(1.0);
+                                let ov_quad = self.viewport.sub_quad(
+                                    content,
+                                    vec2(rx as f32, ry as f32),
+                                    vec2((rx + rw) as f32, (ry + rh) as f32),
+                                    canvas_rect,
+                                    allow_upscale,
+                                    ppp,
+                                );
+                                let prog_seq = crate::reconstruct::RECONSTRUCT_SEQ_BIT
+                                    | ((prog.done as u64) << 32)
+                                    | (frame.seq & 0xFFFF_FFFF);
+                                ai_overlay = Some((
+                                    prog_seq,
+                                    partial.clone(),
+                                    ov_quad,
+                                    phys_scale / sf,
+                                    None,
+                                ));
+                            }
                         }
                     } else if self.compare_active && !self.compare_hold_original {
                         if let Some(res) = self
@@ -2296,6 +2298,9 @@ impl FuwApp {
             self.ai_upscaler.cancel_download();
         }
         if let Some(m) = act.delete_model {
+            if m == AiModelId::FluxImg2Img {
+                self.reconstruct.release_memory();
+            }
             let _ = self.ai_upscaler.delete_model(m);
             self.video_ai.clear();
             self.last_video_ai_seq = 0;
@@ -2402,7 +2407,7 @@ impl eframe::App for FuwApp {
                     && !self.reconstruct.is_busy()
                     && ps.elapsed() >= Duration::from_millis(700)
                 {
-                    let pisa_ready = self
+                    let flux_ready = self
                         .ai_upscaler
                         .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL);
                     let plan = reconstruct::plan_reconstruction(
@@ -2410,9 +2415,11 @@ impl eframe::App for FuwApp {
                         frame.height,
                         None,
                         &self.settings,
-                        pisa_ready,
+                        flux_ready,
                     );
-                    self.reconstruct.maybe_prewarm(plan.model);
+                    if plan.model != AiModelId::FluxImg2Img {
+                        self.reconstruct.maybe_prewarm(plan.model);
+                    }
                 } else if self.settings.reconstruct_prewarm
                     && ps.elapsed() < Duration::from_millis(700)
                 {

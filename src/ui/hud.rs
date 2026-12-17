@@ -328,10 +328,31 @@ pub fn render_video_hud(
                         // Paused-Frame AI Reconstruct wand button
                         let rec_tip = if state.playing {
                             t.reconstruct_pause_first.to_string()
-                        } else if let Some(prog) = state.reconstruct_progress {
+                        } else if let Some(prog) = state.reconstruct_progress.as_ref() {
+                            if prog.stage.is_empty() {
+                                format!(
+                                    "{} · {}/{} · ~{:.0} s",
+                                    t.reconstruct_running_prefix,
+                                    prog.done,
+                                    prog.total,
+                                    prog.eta_secs
+                                )
+                            } else {
+                                format!(
+                                    "{} · {} · {}/{} · ~{:.0} s",
+                                    t.reconstruct_running_prefix,
+                                    prog.stage,
+                                    prog.done,
+                                    prog.total,
+                                    prog.eta_secs
+                                )
+                            }
+                        } else if state.reconstruct_plan.est_secs >= 10.0 {
                             format!(
-                                "{} · {}/{} · ~{:.1} s",
-                                t.reconstruct_running_prefix, prog.done, prog.total, prog.eta_secs
+                                "{} · ~{:.0} s ({})",
+                                t.reconstruct_tip_prefix,
+                                state.reconstruct_plan.est_secs,
+                                state.reconstruct_plan.tier_tag()
                             )
                         } else {
                             format!(
@@ -423,7 +444,7 @@ pub fn render_video_hud(
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("Scene AI · PiSA-SR · 1.8 GB")
+                                                    RichText::new("FLUX.1-dev Img2Img · ~21.6 GB")
                                                         .color(Color32::WHITE),
                                                 )
                                                 .fill(theme::AI),
@@ -431,7 +452,7 @@ pub fn render_video_hud(
                                             .clicked()
                                         {
                                             act.download_reconstruct_models =
-                                                Some(vec![AiModelId::PisaSrDiffusion]);
+                                                Some(vec![AiModelId::FluxImg2Img]);
                                             ui.close();
                                         }
                                         ui.add_space(4.0);
@@ -818,8 +839,8 @@ pub fn render_reconstruct_progress_overlay(
     );
     let status = match prog {
         Some(p) => format!(
-            "{} · {}/{} · ~{:.1} s",
-            t.reconstruct_running_prefix, p.done, p.total, p.eta_secs
+            "{} · {} · {}/{} · ~{:.0} s",
+            t.reconstruct_running_prefix, p.stage, p.done, p.total, p.eta_secs
         ),
         None => format!("{}…", t.reconstruct_running_prefix),
     };
@@ -884,7 +905,7 @@ pub fn render_compare_overlay(
             });
     }
     let model_tag = match res.model {
-        AiModelId::PisaSrDiffusion => "PiSA-SR",
+        AiModelId::FluxImg2Img => "FLUX.1",
         AiModelId::RealWebPhotoDat2_4x => "DAT2",
         AiModelId::NomosWebPhotoPlksr4x => "RealPLKSR",
         AiModelId::UltraSharpV2_4x => "UltraSharp V2",
@@ -972,7 +993,7 @@ pub fn render_compare_overlay(
         .show(ctx, |ui| {
             theme::glass_frame(14).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let is_diff = res.model == AiModelId::PisaSrDiffusion;
+                    let is_diff = res.model == AiModelId::FluxImg2Img;
                     let is_sharp = res.model == AiModelId::UltraSharpV2_4x;
                     if ui
                         .add(
@@ -983,7 +1004,7 @@ pub fn render_compare_overlay(
                         )
                         .clicked()
                     {
-                        act.set_reconstruct_mode = Some(ReconstructMode::SceneDiffusion);
+                        act.set_reconstruct_mode = Some(ReconstructMode::FluxRealistic);
                     }
                     if ui
                         .add(

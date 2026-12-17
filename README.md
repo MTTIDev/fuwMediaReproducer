@@ -6,8 +6,8 @@ A fast, **100% private**, pure-Rust native image and video folder viewer (`efram
 
 - **Zero Rust networking crates**: verify directly in [`Cargo.toml`](Cargo.toml) that there are no HTTP/network crates (`reqwest`, `hyper`, `ureq`, etc.).
 - **Offline media viewing & disabled telemetry**: decoding, thumbnail generation, scrub storyboards, EXIF parsing, ICC color conversion, video playback, and local AI inference run strictly on your PC with ONNX telemetry disabled (`with_telemetry(false)`). Both image and video enhancements default to **Off**, and the optional scrub storyboard QOI disk cache is **Off** by default.
-- **Optional on-demand AI models**: only when you explicitly request AI upscaling/restoration (or click **Download** in Settings / the paused-frame AI menu) for an uninstalled model will `fuwMediaReproducer` fetch that `.onnx` weight from Hugging Face via system `curl` and verify its pinned **SHA-256** digest.
-- **Clean child-process lifecycle**: local `ffmpeg` / `ffprobe` / `curl` workers launch silently on Windows with `CREATE_NO_WINDOW`, run inside an OS **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and are monitored by an active watchdog so zero orphan processes survive even if terminated unexpectedly.
+- **Optional on-demand AI models**: only when you explicitly request AI upscaling/restoration (or click **Download** in Settings / the paused-frame AI menu) for an uninstalled model will `fuwMediaReproducer` fetch the local model weights (`curl` with pinned SHA-256 verification for `.onnx` models, or [`scripts/setup_flux_engine.py`](scripts/setup_flux_engine.py) for the isolated offline `FLUX.1-dev Q5_K_S` engine). Once installed, **FLUX.1-dev runs 100% offline** (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `local_files_only=True`).
+- **Clean child-process lifecycle**: local `ffmpeg` / `ffprobe` / `curl` / `flux_worker.py` workers launch silently on Windows with `CREATE_NO_WINDOW`, run inside an OS **Windows Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and clean up cleanly on cancel/exit so zero orphan processes survive.
 
 ## Hyper-Fast 3-Tier Video Scrub Previews
 
@@ -20,14 +20,14 @@ Holding or dragging anywhere along the video seek bar (even across **1-hour+ 4K 
 
 ## Paused-Frame AI Scene Reconstruction (`E`)
 
-Pause any video and press **`E`** (or click **AI Reconstruct** in the video HUD) to locally reconstruct compressed or low-resolution scenes within a configurable **2–8 s** budget (`4.0 s` default):
+Pause any video and press **`E`** (or click **AI Reconstruct** in the video HUD) to locally reconstruct severely compressed or blurry scenes:
 
-- **Strategy & Budget Governor (`Auto`, `Scene AI`, `Sharp`, `Fast`)**: uses calibrated per-model `ms/tile` EMA timings and one-click compare switching (`Scene AI` ↔ `Sharp`) to pick the right engine:
-  - **Scene AI — 1-Step Generative Diffusion (`PiSA-SR` ONNX bundle, `~1.8 GB` on-demand: `encoder`, `denoiser`, `decoder`)**: reconstructs missing organic anatomy, faces, eyes, animal fur/feathers, and vegetation on severely blurred or heavily compressed video frames (`~81 ms / 512² tile`, `~1.4 s` up to `2048×1152` on DirectML) with edge-preserving low-res bilateral deblocking and wavelet color fidelity alignment.
-  - **Sharp — `4x-UltraSharp V2` (DAT-2, `51.8 MB`)**: crisp, artifact-free structural reconstruction ideal for text, UI, and zoomed details.
-  - **Fast — `4xNomosWebPhoto RealPLKSR` (`29.9 MB`)**: fast pure-convolution restoration for HD/4K frames within tight budgets (capping `4K` long edge so 4× output stays `≤ 8192 px`).
-- **Low-Latency Session Management**: mutually exclusive DirectML VRAM lifecycle (releasing previous GPU sessions before loading the next, with auto-unload after 10 minutes idle), fixed tile shapes (`512×512` PiSA-SR / RealPLKSR, `256×256` UltraSharp V2), quiet 700 ms pause prewarming, progressive tile-by-tile reveals, and bilinear 4:2:0 chroma preparation.
-- **Instant Comparison & Export**: drag the interactive OpenGL scissor split-wipe (`X` toggles Split Wipe vs Full AI), hold **`C`** to peek at the original frame, switch between **`Scene AI`** and **`Sharp`** right from the compare bar, and press **`Ctrl + S`** to asynchronously save the reconstructed full-resolution PNG next to your media file.
+- **Strategy & Governor (`Auto`, `FLUX 4K`, `Sharp`, `Fast`)**: picks the active engine and offers one-click compare switching (`FLUX` ↔ `Sharp`):
+  - **FLUX 4K — Offline `FLUX.1-dev Q5_K_S` `Img2Img` (`~21.6 GB` isolated CUDA environment)**: pre-cleans low-res video frames with fast `RealPLKSR` (or bilateral deblocking), runs a global ~`1.5K` `FLUX.1-dev` `Img2Img` reconstruction pass with live step progress and canvas reveal, then optionally performs a 6-tile cosine-blended **4K** refinement pass (`3072×2048` / `2048×3072` / `3072×1728`, `~10.6 GiB` peak VRAM, configurable strength `0.30–0.75` and 4K toggle in Settings). Capable of photorealistically reconstructing human faces, eyes, animal fur/feathers, and lost scene textures from heavily blurred video frames.
+  - **Sharp — `4x-UltraSharp V2` (DAT-2, `51.8 MB`)**: crisp, artifact-free DirectML structural reconstruction ideal for text, UI, and zoomed details.
+  - **Fast — `4xNomosWebPhoto RealPLKSR` (`29.9 MB`)**: fast pure-convolution DirectML restoration for HD/4K frames within tight budgets.
+- **Clean Session Lifecycle**: DirectML sessions release VRAM before invoking FLUX; `FluxSession` loads strictly on demand (never passively prewarmed while paused) over a `stdout`-isolated JSON-lines pipe (`scripts/flux_worker.py`) and terminates cleanly on cancel, VRAM release, or idle timeout.
+- **Instant Comparison & Export**: drag the interactive OpenGL scissor split-wipe (`X` toggles Split Wipe vs Full AI), hold **`C`** to peek at the original frame, switch between **`FLUX`** and **`Sharp`** right from the compare bar, and press **`Ctrl + S`** to asynchronously save the reconstructed full-resolution PNG next to your media file.
 
 ## Modern Studio UI
 
@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\unregister-windows-default.ps
 | `Space` | Play or pause video (or next image) |
 | `,` / `.` | Previous / next frame (while paused) |
 | `↑` / `↓` / `M` / `L` | Volume `±5%` / Mute / Loop video |
-| `E` | Reconstruct paused video frame with local AI (`3–5 s`) |
+| `E` | Reconstruct paused video frame with local AI (`FLUX 4K` / DirectML) |
 | `Hold C` | Peek original frame during AI comparison |
 | `X` | Toggle Split Wipe vs Full AI view |
 | `Ctrl + S` | Save reconstructed result or current frame as PNG |

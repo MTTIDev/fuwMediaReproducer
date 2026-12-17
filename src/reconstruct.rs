@@ -31,13 +31,13 @@ use crate::ai_tiling::{self, plan_tiles};
 use crate::ai_upscaler::{
     is_model_installed, load_session_with_opts, model_component_paths, model_spec, SessionOpts,
 };
-use crate::pisa_diffusion::{self, PisaSession};
+use crate::flux_engine::{self, FluxSession};
 use crate::settings::{AiModelId, AppSettings, ReconstructMode};
 use crate::video_ai::video_frame_to_rgba;
 use crate::video_player::VideoFrame;
 
-/// Generative 1-step scene diffusion bundle (`PiSA-Lite`: encoder + denoiser + decoder).
-pub const RECONSTRUCT_DIFFUSION_MODEL: AiModelId = AiModelId::PisaSrDiffusion;
+/// Generative photorealistic scene reconstruction engine (`FLUX.1-dev Q5_K_S Img2Img`).
+pub const RECONSTRUCT_DIFFUSION_MODEL: AiModelId = AiModelId::FluxImg2Img;
 /// Primary quality model used for paused-frame reconstruction (`4x-UltraSharpV2` DAT2).
 pub const RECONSTRUCT_QUALITY_MODEL: AiModelId = AiModelId::UltraSharpV2_4x;
 /// Primary fast full-frame model used for paused-frame reconstruction (`4xNomosWebPhoto_RealPLKSR`).
@@ -61,12 +61,15 @@ pub struct ReconstructPlan {
     pub tile_pad: u32,
     pub tile_count: usize,
     pub est_secs: f32,
+    pub flux_strength: f32,
+    pub flux_4k_refine: bool,
 }
 
 impl ReconstructPlan {
     pub fn tier_tag(&self) -> &'static str {
         match self.model {
-            AiModelId::PisaSrDiffusion => "Scene AI (PiSA-SR)",
+            AiModelId::FluxImg2Img if self.flux_4k_refine => "FLUX.1 4K",
+            AiModelId::FluxImg2Img => "FLUX.1 1.5K",
             AiModelId::UltraSharpV2_4x => "Sharp (UltraSharp V2 · DAT2)",
             AiModelId::NomosWebPhotoPlksr4x => "Fast (RealPLKSR)",
             AiModelId::RealWebPhotoDat2_4x => "Quality (DAT2)",
@@ -77,7 +80,6 @@ impl ReconstructPlan {
 
 fn default_ms_per_tile(model: AiModelId) -> f32 {
     match model {
-        AiModelId::PisaSrDiffusion => 85.0,
         AiModelId::UltraSharpV2_4x => 390.0,
         AiModelId::RealWebPhotoDat2_4x => 398.0,
         AiModelId::NomosWebPhotoPlksr4x => 252.0,
@@ -100,13 +102,13 @@ fn even_capped_dims(w: u32, h: u32, max_long_side: u32) -> [u32; 2] {
     [ew, eh]
 }
 
-/// Plans model selection, ROI, optional target dims, and tile estimate for a paused frame.
+/// Plans model selection, ROI, optional target dims, and time estimate for a paused frame.
 pub fn plan_reconstruction(
     frame_w: u32,
     frame_h: u32,
     zoomed_roi: Option<[u32; 4]>,
     settings: &AppSettings,
-    pisa_installed: bool,
+    flux_installed: bool,
 ) -> ReconstructPlan {
     let roi = zoomed_roi.unwrap_or([0, 0, frame_w, frame_h]);
     let rw = roi[2].clamp(2, frame_w.max(2));
@@ -119,9 +121,8 @@ pub fn plan_reconstruction(
     ];
 
     let budget = settings.reconstruct_budget_secs.clamp(2.0, 8.0);
-    let ms_pisa = settings
-        .ms_per_tile_for(RECONSTRUCT_DIFFUSION_MODEL)
-        .unwrap_or_else(|| default_ms_per_tile(RECONSTRUCT_DIFFUSION_MODEL));
+    let flux_strength = settings.flux_strength.clamp(0.30, 0.75);
+    let flux_4k = settings.flux_4k_refine;
     let ms_quality = settings
         .ms_per_tile_for(RECONSTRUCT_QUALITY_MODEL)
         .unwrap_or_else(|| default_ms_per_tile(RECONSTRUCT_QUALITY_MODEL));
@@ -141,29 +142,36 @@ pub fn plan_reconstruction(
             tile_pad: spec.tile_pad,
             tile_count,
             est_secs,
+            flux_strength,
+            flux_4k_refine: flux_4k,
         }
     };
-    let make_pisa_plan = || {
+    let make_flux_plan = || {
         let spec = model_spec(RECONSTRUCT_DIFFUSION_MODEL);
-        let target_dims = pisa_diffusion::plan_pisa_output_dims(rw, rh, budget, ms_pisa);
-        let tiles = pisa_diffusion::plan_pisa_tiles(target_dims[0], target_dims[1])
-            .len()
-            .max(1);
-        let est_secs = (tiles as f32 * ms_pisa) / 1000.0 + 0.12;
+        let target_dims = flux_engine::plan_flux_dims(rw, rh, flux_4k);
+        let p1_steps = ((24.0 * flux_strength) as usize).max(1);
+        let (tile_count, est_secs) = if flux_4k {
+            let tiles = 6usize;
+            (p1_steps + tiles, 165.0)
+        } else {
+            (p1_steps, 48.0)
+        };
         ReconstructPlan {
             model: RECONSTRUCT_DIFFUSION_MODEL,
             roi,
             pre_scale_dims: target_dims,
             tile_in: spec.tile_in,
             tile_pad: spec.tile_pad,
-            tile_count: tiles,
+            tile_count,
             est_secs,
+            flux_strength,
+            flux_4k_refine: flux_4k,
         }
     };
 
     match settings.reconstruct_mode {
-        ReconstructMode::SceneDiffusion => {
-            return make_pisa_plan();
+        ReconstructMode::FluxRealistic => {
+            return make_flux_plan();
         }
         ReconstructMode::Quality => {
             let dims = even_capped_dims(rw, rh, max_in_long);
@@ -174,8 +182,8 @@ pub fn plan_reconstruction(
             return make_plan(RECONSTRUCT_FAST_MODEL, dims, ms_fast);
         }
         ReconstructMode::Auto => {
-            if pisa_installed {
-                return make_pisa_plan();
+            if flux_installed {
+                return make_flux_plan();
             }
         }
     }
@@ -242,9 +250,10 @@ pub struct ReconstructProgress {
     pub done: usize,
     pub total: usize,
     pub eta_secs: f32,
+    pub stage: String,
     pub model: AiModelId,
     pub roi: [u32; 4],
-    pub partial: Arc<RgbaImage>,
+    pub partial: Option<Arc<RgbaImage>>,
 }
 
 enum WorkerCommand {
@@ -482,8 +491,11 @@ impl ReconstructEngine {
         self.last_error.take()
     }
 
-    /// Quietly warms the selected model session when paused (only if installed on disk).
+    /// Quietly warms the selected DirectML model session when paused (skips heavy FLUX worker).
     pub fn maybe_prewarm(&mut self, model: AiModelId) {
+        if model == AiModelId::FluxImg2Img {
+            return;
+        }
         if self.busy.load(Ordering::Relaxed)
             || self.prewarmed_model == Some(model)
             || self.prewarm_requested == Some(model)
@@ -507,8 +519,11 @@ impl ReconstructEngine {
         if !is_model_installed(plan.model) {
             return Err("Model not downloaded".into());
         }
-        let Some(paths) = model_component_paths(plan.model) else {
-            return Err("Models directory unavailable".into());
+        let paths = if plan.model == AiModelId::FluxImg2Img {
+            Vec::new()
+        } else {
+            model_component_paths(plan.model)
+                .ok_or_else(|| "Models directory unavailable".to_string())?
         };
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.last_error = None;
@@ -636,17 +651,14 @@ struct CachedTiledSession {
 
 enum CachedBackend {
     Tiled(CachedTiledSession),
-    Pisa {
-        paths: Vec<PathBuf>,
-        session: PisaSession,
-    },
+    Flux(FluxSession),
 }
 
 impl CachedBackend {
-    fn matches(&self, model: AiModelId, paths: &[PathBuf], tile_in: Option<u32>) -> bool {
+    fn matches(&mut self, model: AiModelId, paths: &[PathBuf], tile_in: Option<u32>) -> bool {
         match self {
-            CachedBackend::Pisa { paths: cp, .. } => {
-                model == AiModelId::PisaSrDiffusion && cp.as_slice() == paths
+            CachedBackend::Flux(sess) => {
+                model == AiModelId::FluxImg2Img && sess.is_alive()
             }
             CachedBackend::Tiled(cs) => {
                 cs.model == model
@@ -658,7 +670,7 @@ impl CachedBackend {
 
     fn backend(&self) -> &'static str {
         match self {
-            CachedBackend::Pisa { session, .. } => session.backend,
+            CachedBackend::Flux(_) => "CUDA FLUX.1-dev",
             CachedBackend::Tiled(cs) => cs.backend,
         }
     }
@@ -669,14 +681,11 @@ fn load_tuned_session(
     paths: &[PathBuf],
     cancel_check: &dyn Fn() -> bool,
 ) -> Result<Option<CachedBackend>, String> {
-    if model == AiModelId::PisaSrDiffusion {
-        let Some(pisa) = PisaSession::load(paths, cancel_check)? else {
+    if model == AiModelId::FluxImg2Img {
+        let Some(sess) = FluxSession::spawn(cancel_check)? else {
             return Ok(None);
         };
-        return Ok(Some(CachedBackend::Pisa {
-            paths: paths.to_vec(),
-            session: pisa,
-        }));
+        return Ok(Some(CachedBackend::Flux(sess)));
     }
     let Some(primary) = paths.first() else {
         return Err("Missing ONNX model path".into());
@@ -723,7 +732,7 @@ fn worker_loop(
             }
             WorkerCommand::Prewarm { model, model_paths } => {
                 let need_reload = cached
-                    .as_ref()
+                    .as_mut()
                     .map(|c| !c.matches(model, &model_paths, None))
                     .unwrap_or(true);
                 if need_reload {
@@ -731,9 +740,7 @@ fn worker_loop(
                     cached = None;
                     if let Ok(Some(mut cb)) = load_tuned_session(model, &model_paths, &|| false) {
                         match &mut cb {
-                            CachedBackend::Pisa { session, .. } => {
-                                let _ = session.warmup();
-                            }
+                            CachedBackend::Flux(_) => {}
                             CachedBackend::Tiled(cs) => {
                                 let spec = model_spec(model);
                                 let dummy = RgbaImage::new(spec.tile_in, spec.tile_in);
@@ -766,8 +773,69 @@ fn worker_loop(
                     continue;
                 }
 
+                let Some(full_rgba) = video_frame_to_rgba(&frame) else {
+                    let _ = tx.send(WorkerEvent::Failed {
+                        gen,
+                        message: "Failed to convert video frame to RGBA".into(),
+                    });
+                    if !cancel_check() {
+                        busy.store(false, Ordering::Relaxed);
+                    }
+                    ctx.request_repaint();
+                    continue;
+                };
+
+                let [rx, ry, rw, rh] = plan.roi;
+                let mut src_roi = image::imageops::crop_imm(&full_rgba, rx, ry, rw, rh).to_image();
+
+                if cancel_check() {
+                    continue;
+                }
+
+                let t_start = Instant::now();
+
+                // Pre-clean severely low-resolution ROIs before handing to FLUX.1-dev.
+                // Release any temporary RealPLKSR DirectML session before loading FLUX VRAM.
+                if plan.model == AiModelId::FluxImg2Img {
+                    if rw.min(rh) < 480 && is_model_installed(RECONSTRUCT_FAST_MODEL) {
+                        if let Some(plksr_path) =
+                            model_component_paths(RECONSTRUCT_FAST_MODEL).and_then(|mut p| p.drain(..).next())
+                        {
+                            // Free any currently cached DirectML/FLUX session first if not RealPLKSR.
+                            if !cached
+                                .as_mut()
+                                .is_some_and(|c| c.matches(RECONSTRUCT_FAST_MODEL, std::slice::from_ref(&plksr_path), None))
+                            {
+                                cached = None;
+                            }
+                            if let Ok(Some(CachedBackend::Tiled(mut plksr))) =
+                                load_tuned_session(RECONSTRUCT_FAST_MODEL, &[plksr_path], &cancel_check)
+                            {
+                                let spec = model_spec(RECONSTRUCT_FAST_MODEL);
+                                if let Ok(Some((clean, _))) = ai_tiling::run_tiled_inference(
+                                    &mut plksr.session,
+                                    &src_roi,
+                                    [0, 0, src_roi.width(), src_roi.height()],
+                                    spec.tile_in,
+                                    spec.tile_pad,
+                                    &cancel_check,
+                                    None,
+                                ) {
+                                    src_roi = clean;
+                                }
+                                drop(plksr);
+                            }
+                        }
+                    } else if rw.min(rh) < 720 {
+                        src_roi = flux_engine::bilateral_deblock_lowres(&src_roi, 2, 1.5, 22.0);
+                    }
+                    if cancel_check() {
+                        continue;
+                    }
+                }
+
                 let need_reload = cached
-                    .as_ref()
+                    .as_mut()
                     .map(|c| !c.matches(plan.model, &model_paths, Some(plan.tile_in)))
                     .unwrap_or(true);
                 if need_reload {
@@ -786,26 +854,6 @@ fn worker_loop(
                     }
                 }
 
-                let t_start = Instant::now();
-                let Some(full_rgba) = video_frame_to_rgba(&frame) else {
-                    let _ = tx.send(WorkerEvent::Failed {
-                        gen,
-                        message: "Failed to convert video frame to RGBA".into(),
-                    });
-                    if !cancel_check() {
-                        busy.store(false, Ordering::Relaxed);
-                    }
-                    ctx.request_repaint();
-                    continue;
-                };
-
-                let [rx, ry, rw, rh] = plan.roi;
-                let src_roi = image::imageops::crop_imm(&full_rgba, rx, ry, rw, rh).to_image();
-
-                if cancel_check() {
-                    continue;
-                }
-
                 let tile_t0 = Instant::now();
                 let mut on_tile = |done: usize, total: usize, partial: &RgbaImage| {
                     let elapsed = tile_t0.elapsed().as_secs_f32();
@@ -817,31 +865,50 @@ fn worker_loop(
                             done,
                             total,
                             eta_secs: eta,
+                            stage: plan.tier_tag().to_string(),
                             model: plan.model,
                             roi: plan.roi,
-                            partial: Arc::new(partial.clone()),
+                            partial: Some(Arc::new(partial.clone())),
                         },
                     });
                     ctx.request_repaint();
                 };
 
                 match cached.as_mut() {
-                    Some(CachedBackend::Pisa { session, .. }) => {
-                        match pisa_diffusion::run_scene(
-                            session,
+                    Some(CachedBackend::Flux(sess)) => {
+                        let flux_t0 = Instant::now();
+                        let mut on_flux_prog =
+                            |done: usize, total: usize, stage: &str, partial: Option<RgbaImage>| {
+                                let elapsed = flux_t0.elapsed().as_secs_f32();
+                                let eta = if done > 0 {
+                                    (elapsed / done as f32) * total.saturating_sub(done) as f32
+                                } else {
+                                    plan.est_secs
+                                };
+                                let _ = tx.send(WorkerEvent::Progress {
+                                    gen,
+                                    prog: ReconstructProgress {
+                                        done,
+                                        total,
+                                        eta_secs: eta,
+                                        stage: stage.to_string(),
+                                        model: plan.model,
+                                        roi: plan.roi,
+                                        partial: partial.map(Arc::new),
+                                    },
+                                });
+                                ctx.request_repaint();
+                            };
+                        match sess.run(
                             &src_roi,
-                            plan.pre_scale_dims,
+                            plan.flux_strength,
+                            plan.flux_4k_refine,
                             &cancel_check,
-                            Some(&mut on_tile),
+                            Some(&mut on_flux_prog),
                         ) {
-                            Ok(Some((out_img, stats))) => {
+                            Ok(Some((out_img, _flux_secs))) => {
                                 if !cancel_check() {
                                     let elapsed_secs = t_start.elapsed().as_secs_f32();
-                                    let ms_per_tile = if stats.tile_count > 1 {
-                                        stats.mean_steady_ms
-                                    } else {
-                                        stats.first_tile_ms
-                                    };
                                     let scale = (out_img.width() as f32 / rw.max(1) as f32)
                                         .round()
                                         .max(1.0) as u32;
@@ -855,14 +922,15 @@ fn worker_loop(
                                             scale,
                                             image: Arc::new(out_img),
                                             elapsed_secs,
-                                            ms_per_tile,
-                                            backend: session.backend,
+                                            ms_per_tile: 0.0,
+                                            backend: "CUDA FLUX.1-dev",
                                         },
                                     });
                                 }
                             }
                             Ok(None) => {}
                             Err(e) => {
+                                cached = None;
                                 let _ = tx.send(WorkerEvent::Failed { gen, message: e });
                             }
                         }
@@ -970,7 +1038,7 @@ mod tests {
             ..Default::default()
         };
 
-        // When PiSA-SR is not installed yet, Auto picks Sharp DAT2 / Fast RealPLKSR by resolution & budget.
+        // When FLUX.1-dev is not installed yet, Auto falls back to UltraSharpV2 / RealPLKSR by resolution & budget.
         let p480_roi = plan_reconstruction(854, 480, Some([0, 0, 480, 270]), &s, false);
         assert_eq!(p480_roi.model, RECONSTRUCT_QUALITY_MODEL);
         assert_eq!(p480_roi.pre_scale_dims, [480, 270]);
@@ -987,15 +1055,14 @@ mod tests {
         assert_eq!(p4k.model, RECONSTRUCT_FAST_MODEL);
         assert!(p4k.pre_scale_dims[0].max(p4k.pre_scale_dims[1]) <= 2048);
 
-        // When PiSA-SR is installed, Auto picks SceneDiffusion within budget.
+        // When FLUX.1-dev is installed, Auto chooses FLUX.1 Img2Img at 4K resolution.
         let p_diff_roi = plan_reconstruction(854, 480, Some([0, 0, 128, 192]), &s, true);
         assert_eq!(p_diff_roi.model, RECONSTRUCT_DIFFUSION_MODEL);
-        assert_eq!(p_diff_roi.pre_scale_dims, [512, 768]);
-        assert!(p_diff_roi.est_secs <= 4.0);
+        assert_eq!(p_diff_roi.pre_scale_dims, [2048, 3072]);
+        assert!(p_diff_roi.flux_4k_refine);
 
         let p_diff_1080 = plan_reconstruction(1920, 1080, None, &s, true);
         assert_eq!(p_diff_1080.model, RECONSTRUCT_DIFFUSION_MODEL);
-        assert!(p_diff_1080.pre_scale_dims[0] <= 2048);
-        assert!(p_diff_1080.est_secs <= 4.0);
+        assert_eq!(p_diff_1080.pre_scale_dims, [3072, 1728]);
     }
 }

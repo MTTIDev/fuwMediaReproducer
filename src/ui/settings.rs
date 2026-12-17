@@ -406,11 +406,28 @@ fn render_tab_body(
                         &mut settings.reconstruct_mode,
                         &[
                             (ReconstructMode::Auto, t.reconstruct_modes[0]),
-                            (ReconstructMode::SceneDiffusion, t.reconstruct_modes[1]),
+                            (ReconstructMode::FluxRealistic, t.reconstruct_modes[1]),
                             (ReconstructMode::Quality, t.reconstruct_modes[2]),
                             (ReconstructMode::Fast, t.reconstruct_modes[3]),
                         ],
                     ) {
+                        act.settings_changed = true;
+                    }
+                });
+                ui.separator();
+                setting_row(ui, t.flux_strength_label, t.flux_strength_desc, |ui| {
+                    let mut st = settings.flux_strength;
+                    if ui
+                        .add(egui::Slider::new(&mut st, 0.30..=0.75).step_by(0.02))
+                        .changed()
+                    {
+                        settings.flux_strength = st;
+                        act.settings_changed = true;
+                    }
+                });
+                ui.separator();
+                setting_row(ui, t.flux_4k_refine_label, t.flux_4k_refine_desc, |ui| {
+                    if toggle_switch(ui, &mut settings.flux_4k_refine).changed() {
                         act.settings_changed = true;
                     }
                 });
@@ -448,15 +465,13 @@ fn render_tab_body(
                         }
                     });
                 });
-                if settings.reconstruct_ms_per_tile_pisa > 0.0
-                    || settings.reconstruct_ms_per_tile_ultrasharp > 0.0
+                if settings.reconstruct_ms_per_tile_ultrasharp > 0.0
                     || settings.reconstruct_ms_per_tile_plksr > 0.0
                 {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
-                            "Calibrated: PiSA-SR {:.0} · UltraSharp V2 {:.0} · RealPLKSR {:.0} ms/tile",
-                            settings.reconstruct_ms_per_tile_pisa,
+                            "Calibrated: UltraSharp V2 {:.0} · RealPLKSR {:.0} ms/tile",
                             settings.reconstruct_ms_per_tile_ultrasharp,
                             settings.reconstruct_ms_per_tile_plksr
                         ))
@@ -576,7 +591,7 @@ fn render_tab_body(
                 ui.label(RichText::new(t.settings_privacy_note).color(theme::TEXT_HI));
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("fuwMediaReproducer · OpenGL 3.3 Core · Local FFmpeg · ONNX DirectML")
+                    RichText::new("fuwMediaReproducer · OpenGL 3.3 Core · Local FFmpeg · ONNX DirectML · CUDA FLUX.1-dev")
                         .font(theme::font_mono(11.5))
                         .color(theme::TEXT_MID),
                 );

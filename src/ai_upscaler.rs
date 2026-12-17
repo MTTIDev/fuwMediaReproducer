@@ -56,21 +56,6 @@ pub struct ModelSpec {
     pub extra_components: &'static [ModelComponent],
 }
 
-const PISA_EXTRA_COMPONENTS: [ModelComponent; 2] = [
-    ModelComponent {
-        rel_path: "pisa_sr/decoder.onnx",
-        url: "https://huggingface.co/AllGPTORG/PiSA-Lite/resolve/main/onnx/decoder.onnx/decoder.onnx",
-        expected_bytes: 99_084_465,
-        sha256: "a6746bd6393309743723b319be38a427e588ab07c5cb4962d4574c45f5495ba7",
-    },
-    ModelComponent {
-        rel_path: "pisa_sr/denoiser.onnx",
-        url: "https://huggingface.co/AllGPTORG/PiSA-Lite/resolve/main/onnx/denoiser.onnx/denoiser.onnx",
-        expected_bytes: 1_732_703_600,
-        sha256: "9523f6f45799ae401c028c55f57f4e067e50486f68f250804e0694d94ffae8a0",
-    },
-];
-
 const MODEL_SPECS: [ModelSpec; 9] = [
     ModelSpec {
         id: AiModelId::ClearReality4x,
@@ -169,16 +154,16 @@ const MODEL_SPECS: [ModelSpec; 9] = [
         extra_components: &[],
     },
     ModelSpec {
-        id: AiModelId::PisaSrDiffusion,
-        filename: "pisa_sr/encoder.onnx",
-        url: "https://huggingface.co/AllGPTORG/PiSA-Lite/resolve/main/onnx/encoder.onnx/encoder.onnx",
-        expected_bytes: 1_900_216_672,
-        sha256: "287c3493e28a2097ee0128ea18a31aa2a14b71bc213c952f97e3d18b2d035fc3",
+        id: AiModelId::FluxImg2Img,
+        filename: "flux_engine/models/flux_gguf/flux1-dev-Q5_K_S.gguf",
+        url: "",
+        expected_bytes: crate::flux_engine::EXPECTED_FLUX_BYTES,
+        sha256: "",
         scale: 4,
-        tile_in: 512,
-        tile_pad: 64,
+        tile_in: 1152,
+        tile_pad: 192,
         dim_symbols: None,
-        extra_components: &PISA_EXTRA_COMPONENTS,
+        extra_components: &[],
     },
 ];
 
@@ -238,6 +223,9 @@ pub fn model_component_paths(id: AiModelId) -> Option<Vec<PathBuf>> {
 
 /// Returns `true` when every file required by `id` is installed on disk.
 pub fn is_model_installed(id: AiModelId) -> bool {
+    if id == AiModelId::FluxImg2Img {
+        return crate::flux_engine::is_flux_installed();
+    }
     model_component_paths(id)
         .map(|paths| !paths.is_empty() && paths.iter().all(|p| is_model_installed_at(p)))
         .unwrap_or(false)
@@ -451,19 +439,46 @@ impl AiUpscaler {
         let handle = thread::Builder::new()
             .name("fuw-model-dl".into())
             .spawn(move || {
-                let res = download_model_with_progress(spec, &dest_dir, &cancel, |done| {
-                    *status_arc.lock().unwrap_or_else(|e| e.into_inner()) =
-                        DownloadStatus::Downloading {
-                            model,
-                            downloaded: done,
-                            total: spec.expected_bytes,
-                        };
-                    ui_ctx.request_repaint();
-                }, || {
-                    *status_arc.lock().unwrap_or_else(|e| e.into_inner()) =
-                        DownloadStatus::Verifying(model);
-                    ui_ctx.request_repaint();
-                });
+                let res = if model == AiModelId::FluxImg2Img {
+                    crate::flux_engine::install_flux_engine_with_progress(
+                        &cancel,
+                        |done| {
+                            *status_arc.lock().unwrap_or_else(|e| e.into_inner()) =
+                                DownloadStatus::Downloading {
+                                    model,
+                                    downloaded: done,
+                                    total: spec.expected_bytes,
+                                };
+                            ui_ctx.request_repaint();
+                        },
+                        || {
+                            *status_arc.lock().unwrap_or_else(|e| e.into_inner()) =
+                                DownloadStatus::Verifying(model);
+                            ui_ctx.request_repaint();
+                        },
+                    )
+                    .map(|_| PathBuf::new())
+                } else {
+                    download_model_with_progress(
+                        spec,
+                        &dest_dir,
+                        &cancel,
+                        |done| {
+                            *status_arc.lock().unwrap_or_else(|e| e.into_inner()) =
+                                DownloadStatus::Downloading {
+                                    model,
+                                    downloaded: done,
+                                    total: spec.expected_bytes,
+                                };
+                            ui_ctx.request_repaint();
+                        },
+                        || {
+                            *status_arc.lock().unwrap_or_else(|e| e.into_inner()) =
+                                DownloadStatus::Verifying(model);
+                            ui_ctx.request_repaint();
+                        },
+                    )
+                };
 
                 let next = match res {
                     Ok(_) => DownloadStatus::Idle,
@@ -517,8 +532,11 @@ impl Drop for AiUpscaler {
     }
 }
 
-/// Deletes all local `.onnx` files (and empty bundle subdir) for `model` if present.
+/// Deletes all local weights (or isolated FLUX engine) for `model` if present.
 pub fn delete_model_file(model: AiModelId) -> Result<(), String> {
+    if model == AiModelId::FluxImg2Img {
+        return crate::flux_engine::delete_flux_engine();
+    }
     if let Some(paths) = model_component_paths(model) {
         for p in &paths {
             if p.exists() {

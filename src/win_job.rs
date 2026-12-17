@@ -1,5 +1,140 @@
 //! Windows process hygiene (Job Object kill-on-close) and native DWM caption theming.
 
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+
+/// Per-child Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+///
+/// Attaching spawned `.venv\Scripts\python.exe` launcher shims and their Python
+/// worker child processes ensures `terminate()` / `Drop` reaps the entire tree.
+pub struct ChildJob {
+    #[cfg(windows)]
+    handle: HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ChildJob {}
+
+impl ChildJob {
+    /// Creates an anonymous kill-on-close Job Object.
+    pub fn new_kill_on_close() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::{
+                CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+
+            unsafe {
+                let job: HANDLE = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = core::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    core::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Some(Self {})
+        }
+    }
+
+    /// Assigns an already-spawned [`std::process::Child`] to this Job Object.
+    pub fn assign_child(&self, child: &std::process::Child) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+            if self.handle.is_null() {
+                return false;
+            }
+            unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle() as HANDLE) != 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            true
+        }
+    }
+
+    /// Assigns another process (e.g., child `python.exe` spawned by `.venv` shim) by PID.
+    pub fn assign_pid(&self, pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            };
+
+            if self.handle.is_null() || pid == 0 {
+                return false;
+            }
+            unsafe {
+                let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if proc.is_null() {
+                    return false;
+                }
+                let ok = AssignProcessToJobObject(self.handle, proc) != 0;
+                let _ = CloseHandle(proc);
+                ok
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    /// Explicitly terminates every process inside the Job Object and closes the handle.
+    pub fn terminate(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
 /// Assigns the current process to an anonymous Windows Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Every descendant child (`ffmpeg`, `ffprobe`,
 /// `curl.exe`) inherits this job so even a crash or Task Manager kill reaps all children.
@@ -111,5 +246,12 @@ mod tests {
     #[test]
     fn job_object_initializes() {
         assert!(init_job_object());
+    }
+
+    #[test]
+    fn child_job_creates_and_drops() {
+        let job = ChildJob::new_kill_on_close();
+        assert!(job.is_some());
+        drop(job);
     }
 }
