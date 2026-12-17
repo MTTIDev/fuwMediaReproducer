@@ -57,6 +57,7 @@ impl ToastManager {
         if self.items.is_empty() {
             return;
         }
+        let p = theme::palette();
         let fade = 0.16_f32;
         for (idx, entry) in self.items.iter().enumerate() {
             let age = entry.created.elapsed().as_secs_f32();
@@ -66,10 +67,10 @@ impl ToastManager {
             let stack_y = bottom_offset + idx as f32 * 42.0 - slide_y;
 
             let (icon, color) = match entry.kind {
-                ToastKind::Info => (Icon::Info, theme::ACCENT),
-                ToastKind::Success => (Icon::Check, theme::SUCCESS),
-                ToastKind::Warning => (Icon::Enhance, theme::WARNING),
-                ToastKind::Error => (Icon::Close, theme::DANGER),
+                ToastKind::Info => (Icon::Info, p.accent),
+                ToastKind::Success => (Icon::Check, p.success),
+                ToastKind::Warning => (Icon::Enhance, p.warning),
+                ToastKind::Error => (Icon::Close, p.danger),
             };
 
             egui::Area::new(Id::unique(("toast", entry.id)))
@@ -79,8 +80,8 @@ impl ToastManager {
                 .show(ctx, |ui| {
                     ui.multiply_opacity(alpha);
                     egui::Frame::new()
-                        .fill(theme::SURFACE_2)
-                        .stroke(Stroke::new(1.0, theme::HAIRLINE_STRONG))
+                        .fill(p.surface_2)
+                        .stroke(Stroke::new(1.0, p.hairline_strong))
                         .corner_radius(CornerRadius::same(18))
                         .shadow(theme::shadow_e2())
                         .inner_margin(egui::Margin::symmetric(14, 7))
@@ -94,7 +95,7 @@ impl ToastManager {
                                 ui.label(
                                     RichText::new(&entry.msg)
                                         .font(theme::font_medium(12.5))
-                                        .color(theme::TEXT_HI),
+                                        .color(p.text_hi),
                                 );
                             });
                         });

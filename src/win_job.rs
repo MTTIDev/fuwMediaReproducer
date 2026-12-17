@@ -218,28 +218,48 @@ pub fn init_job_object() -> bool {
     }
 }
 
-/// Styles the Windows 11 native title bar caption & text to match our dark top bar.
-pub fn apply_dark_titlebar(
+#[cfg(windows)]
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Captures the main Win32 `HWND` and applies native Windows 11 DWM dark/light titlebar colors.
+pub fn init_titlebar(
     cc: &eframe::CreationContext<'_>,
+    dark: bool,
     caption_rgb: [u8; 3],
     text_rgb: [u8; 3],
 ) {
     #[cfg(windows)]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if let Ok(wh) = cc.window_handle() {
+            if let RawWindowHandle::Win32(h) = wh.as_raw() {
+                MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        apply_window_theme(dark, caption_rgb, text_rgb);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (cc, dark, caption_rgb, text_rgb);
+    }
+}
+
+/// Live-updates Windows 11 DWM immersive mode, caption fill, and caption text colors.
+pub fn apply_window_theme(dark: bool, caption_rgb: [u8; 3], text_rgb: [u8; 3]) {
+    #[cfg(windows)]
+    {
         use windows_sys::Win32::Graphics::Dwm::{
             DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
         };
 
-        let Ok(wh) = cc.window_handle() else {
+        let raw = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+        if raw == 0 {
             return;
-        };
-        let RawWindowHandle::Win32(h) = wh.as_raw() else {
-            return;
-        };
-        let hwnd = h.hwnd.get() as *mut core::ffi::c_void;
-        let dark: i32 = 1;
+        }
+        let hwnd = raw as *mut core::ffi::c_void;
+        let dark_val: i32 = i32::from(dark);
         let caption_color: u32 = (caption_rgb[0] as u32)
             | ((caption_rgb[1] as u32) << 8)
             | ((caption_rgb[2] as u32) << 16);
@@ -249,7 +269,7 @@ pub fn apply_dark_titlebar(
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                &dark as *const _ as *const core::ffi::c_void,
+                &dark_val as *const _ as *const core::ffi::c_void,
                 core::mem::size_of::<i32>() as u32,
             );
             let _ = DwmSetWindowAttribute(
@@ -268,7 +288,7 @@ pub fn apply_dark_titlebar(
     }
     #[cfg(not(windows))]
     {
-        let _ = (cc, caption_rgb, text_rgb);
+        let _ = (dark, caption_rgb, text_rgb);
     }
 }
 

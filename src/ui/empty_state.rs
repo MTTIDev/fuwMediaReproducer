@@ -31,6 +31,7 @@ pub fn render_empty_state(
         clear_filters: false,
     };
 
+    let p = theme::palette();
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.centered_and_justified(|ui| {
             let box_w = (rect.width() - 48.0).clamp(280.0, 520.0);
@@ -44,7 +45,7 @@ pub fn render_empty_state(
                 let pts = rounded_rect_outline(r, cr);
                 ui.painter().add(Shape::dashed_line(
                     &pts,
-                    Stroke::new(1.2, theme::HAIRLINE_STRONG),
+                    Stroke::new(1.2, p.hairline_strong),
                     7.0,
                     6.0,
                 ));
@@ -59,18 +60,18 @@ pub fn render_empty_state(
                     ui.painter().circle_filled(
                         mark_r.center(),
                         46.0,
-                        Color32::from_rgba_unmultiplied(theme::ACCENT.r(), theme::ACCENT.g(), theme::ACCENT.b(), 20),
+                        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 20),
                     );
                     ui.painter().rect_filled(
                         mark_r,
                         CornerRadius::same(18),
-                        theme::SURFACE_2,
+                        p.surface_2,
                     );
                     theme::paint_icon(
                         ui.painter(),
                         mark_r.shrink(18.0),
                         Icon::Slideshow,
-                        theme::ACCENT_HOVER,
+                        p.accent_hover,
                     );
 
                     ui.add_space(18.0);
@@ -78,13 +79,13 @@ pub fn render_empty_state(
                         ui.label(
                             RichText::new(t.scanning_folder)
                                 .font(theme::font_semibold(18.0))
-                                .color(theme::TEXT_HI),
+                                .color(p.text_hi),
                         );
                     } else if has_dir.is_some() && has_any_items {
                         ui.label(
                             RichText::new(t.no_filter_matches)
                                 .font(theme::font_semibold(16.0))
-                                .color(theme::TEXT_HI),
+                                .color(p.text_hi),
                         );
                         ui.add_space(14.0);
                         if primary_button(ui, t.clear_filters_btn).clicked() {
@@ -94,13 +95,13 @@ pub fn render_empty_state(
                         ui.label(
                             RichText::new(t.no_media_found_prefix)
                                 .font(theme::font_semibold(16.0))
-                                .color(theme::TEXT_HI),
+                                .color(p.text_hi),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(dir.display().to_string())
                                 .font(theme::font_mono(11.5))
-                                .color(theme::TEXT_MID),
+                                .color(p.text_mid),
                         );
                         ui.add_space(16.0);
                         if primary_button(ui, t.open_another_folder_btn).clicked() {
@@ -110,13 +111,13 @@ pub fn render_empty_state(
                         ui.label(
                             RichText::new(t.empty_headline)
                                 .font(theme::font_semibold(22.0))
-                                .color(theme::TEXT_HI),
+                                .color(p.text_hi),
                         );
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(t.tagline)
                                 .font(egui::FontId::proportional(13.0))
-                                .color(theme::TEXT_MID),
+                                .color(p.text_mid),
                         );
                         ui.add_space(20.0);
 
@@ -137,12 +138,12 @@ pub fn render_empty_state(
                             let avail = ui.available_width();
                             ui.add_space(((avail - 230.0) * 0.5).max(0.0));
                             keycap(ui, "Ctrl O");
-                            ui.label(RichText::new("·").color(theme::TEXT_LO));
+                            ui.label(RichText::new("·").color(p.text_lo));
                             keycap(ui, "Ctrl ⇧ O");
                             ui.label(
                                 RichText::new(format!("· {}", t.drop_hint))
                                     .font(egui::FontId::proportional(11.5))
-                                    .color(theme::TEXT_LO),
+                                    .color(p.text_lo),
                             );
                         });
                     }
@@ -155,6 +156,7 @@ pub fn render_empty_state(
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let p = theme::palette();
     let font = theme::font_semibold(13.0);
     let galley = ui
         .painter()
@@ -164,11 +166,11 @@ fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let bg = if resp.is_pointer_button_down_on() {
-        theme::ACCENT_PRESSED
+        p.accent_pressed
     } else if resp.hovered() {
-        theme::ACCENT_HOVER
+        p.accent_hover
     } else {
-        theme::ACCENT
+        p.accent
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(9), bg);
@@ -184,24 +186,25 @@ fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let p = theme::palette();
     let font = theme::font_medium(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, theme::TEXT_HI);
+        .layout_no_wrap(label.to_string(), font, p.text_hi);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 36.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let bg = if resp.hovered() {
-        theme::SURFACE_3
+        p.surface_3
     } else {
-        theme::SURFACE_2
+        p.surface_2
     };
     ui.painter().rect(
         rect,
         CornerRadius::same(9),
         bg,
-        Stroke::new(1.0, theme::HAIRLINE_STRONG),
+        Stroke::new(1.0, p.hairline_strong),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -210,7 +213,7 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        theme::TEXT_HI,
+        p.text_hi,
     );
     resp
 }

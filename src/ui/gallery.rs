@@ -40,11 +40,12 @@ pub fn render_gallery(
         sort_changed: false,
     };
 
+    let p = theme::palette();
     let total = filtered_indices.len();
 
     // 48 px header
     let header_resp = egui::Frame::new()
-        .fill(theme::CANVAS)
+        .fill(p.canvas)
         .inner_margin(egui::Margin::symmetric(20, 10))
         .show(ui, |ui| {
             ui.set_min_height(28.0);
@@ -52,12 +53,12 @@ pub fn render_gallery(
                 ui.label(
                     RichText::new(t.gallery_heading)
                         .font(theme::font_semibold(15.0))
-                        .color(theme::TEXT_HI),
+                        .color(p.text_hi),
                 );
                 ui.label(
                     RichText::new(format!("{total} {}", t.items_suffix))
                         .font(theme::font_mono(11.5))
-                        .color(theme::TEXT_LO),
+                        .color(p.text_lo),
                 );
                 ui.add_space(10.0);
                 for f in Filter::ALL {
@@ -77,7 +78,7 @@ pub fn render_gallery(
                     ui.label(
                         RichText::new(t.size_label)
                             .font(egui::FontId::proportional(11.5))
-                            .color(theme::TEXT_MID),
+                            .color(p.text_mid),
                     );
                     ui.add_space(6.0);
 
@@ -177,11 +178,11 @@ pub fn render_gallery(
                             ui.painter().rect_stroke(
                                 thumb_rect,
                                 CornerRadius::same(10),
-                                Stroke::new(2.0, theme::ACCENT),
+                                Stroke::new(2.0, p.accent),
                                 StrokeKind::Outside,
                             );
                             let check_c = pos2(thumb_rect.right() - 14.0, thumb_rect.top() + 14.0);
-                            ui.painter().circle_filled(check_c, 9.0, theme::ACCENT);
+                            ui.painter().circle_filled(check_c, 9.0, p.accent);
                             theme::paint_icon(
                                 ui.painter(),
                                 Rect::from_center_size(check_c, vec2(12.0, 12.0)),
@@ -189,13 +190,17 @@ pub fn render_gallery(
                                 Color32::WHITE,
                             );
                         } else if hover_t > 0.02 {
+                            let ha = (p.hairline_strong.a() as f32 * hover_t).round() as u8;
+                            let hc = Color32::from_rgba_unmultiplied(
+                                p.hairline_strong.r(),
+                                p.hairline_strong.g(),
+                                p.hairline_strong.b(),
+                                ha,
+                            );
                             ui.painter().rect_stroke(
                                 thumb_rect,
                                 CornerRadius::same(10),
-                                Stroke::new(
-                                    1.5,
-                                    Color32::from_white_alpha((hover_t * 38.0).round() as u8),
-                                ),
+                                Stroke::new(1.5, hc),
                                 StrokeKind::Inside,
                             );
                         }
@@ -207,7 +212,7 @@ pub fn render_gallery(
                                 let g = ui.painter().layout_no_wrap(
                                     dstr,
                                     theme::font_mono(10.5),
-                                    theme::TEXT_HI,
+                                    p.pill_dark_text,
                                 );
                                 let pw = g.size().x + 12.0;
                                 let pill_r = Rect::from_min_size(
@@ -220,7 +225,7 @@ pub fn render_gallery(
                                 ui.painter().rect_filled(
                                     pill_r,
                                     CornerRadius::same(9),
-                                    theme::PILL_DARK,
+                                    p.pill_dark,
                                 );
                                 ui.painter().galley(
                                     pos2(
@@ -228,18 +233,18 @@ pub fn render_gallery(
                                         pill_r.center().y - g.size().y * 0.5,
                                     ),
                                     g,
-                                    theme::TEXT_HI,
+                                    p.pill_dark_text,
                                 );
                             } else {
                                 let badge_c =
                                     pos2(thumb_rect.right() - 16.0, thumb_rect.bottom() - 16.0);
                                 ui.painter()
-                                    .circle_filled(badge_c, 11.0, theme::PILL_DARK);
+                                    .circle_filled(badge_c, 11.0, p.pill_dark);
                                 theme::paint_icon(
                                     ui.painter(),
                                     Rect::from_center_size(badge_c, vec2(12.0, 12.0)),
                                     Icon::Play,
-                                    Color32::WHITE,
+                                    p.pill_dark_text,
                                 );
                             }
                         }
@@ -251,9 +256,9 @@ pub fn render_gallery(
                         );
                         let cap = middle_ellipsis(&item.name, (tile_s / 7.2) as usize);
                         let col = if is_sel || resp.hovered() {
-                            theme::TEXT_HI
+                            p.text_hi
                         } else {
-                            theme::TEXT_MID
+                            p.text_mid
                         };
                         ui.painter().with_clip_rect(cap_rect).text(
                             pos2(cap_rect.left(), cap_rect.center().y),

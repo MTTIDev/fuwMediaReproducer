@@ -54,6 +54,7 @@ fn paint_filmstrip_contents(
             let start = ((viewport_rect.min.x / STEP).floor() as isize - 3).max(0) as usize;
             let end = ((viewport_rect.max.x / STEP).ceil() as usize + 4).min(total);
 
+            let p = theme::palette();
             for (idx, &raw_idx) in filtered_indices.iter().enumerate().take(end).skip(start) {
                 let item = &all_items[raw_idx];
                 let base_rect = Rect::from_min_size(
@@ -76,7 +77,7 @@ fn paint_filmstrip_contents(
                 let hover_lift = if resp.hovered() && !is_sel { -1.0 } else { 0.0 };
                 let thumb_rect = base_rect.translate(vec2(0.0, hover_lift));
 
-                let alpha = if is_sel || resp.hovered() { 255 } else { 158 };
+                let alpha = if is_sel || resp.hovered() { 255 } else { 205 };
                 let tint = Color32::from_white_alpha(alpha);
 
                 if let Some(tex) = thumbnails.get(item) {
@@ -99,7 +100,7 @@ fn paint_filmstrip_contents(
                         let g = ui.painter().layout_no_wrap(
                             dur_txt,
                             theme::font_mono(10.0),
-                            theme::TEXT_HI,
+                            p.pill_dark_text,
                         );
                         let cw = g.size().x + 8.0;
                         let chip_r = Rect::from_min_size(
@@ -107,24 +108,24 @@ fn paint_filmstrip_contents(
                             vec2(cw, 14.0),
                         );
                         ui.painter()
-                            .rect_filled(chip_r, CornerRadius::same(7), theme::PILL_DARK);
+                            .rect_filled(chip_r, CornerRadius::same(7), p.pill_dark);
                         ui.painter().galley(
                             pos2(
                                 chip_r.center().x - g.size().x * 0.5,
                                 chip_r.center().y - g.size().y * 0.5,
                             ),
                             g,
-                            theme::TEXT_HI,
+                            p.pill_dark_text,
                         );
                     } else {
                         let badge_c =
                             pos2(thumb_rect.right() - 11.0, thumb_rect.bottom() - 11.0);
-                        ui.painter().circle_filled(badge_c, 8.0, theme::PILL_DARK);
+                        ui.painter().circle_filled(badge_c, 8.0, p.pill_dark);
                         theme::paint_icon(
                             ui.painter(),
                             Rect::from_center_size(badge_c, vec2(10.0, 10.0)),
                             Icon::Play,
-                            Color32::WHITE,
+                            p.pill_dark_text,
                         );
                     }
                 }
@@ -133,14 +134,14 @@ fn paint_filmstrip_contents(
                     ui.painter().rect_stroke(
                         thumb_rect.expand(2.0),
                         CornerRadius::same(8),
-                        Stroke::new(2.0, theme::ACCENT),
+                        Stroke::new(2.0, p.accent),
                         StrokeKind::Outside,
                     );
                 } else if resp.hovered() {
                     ui.painter().rect_stroke(
                         thumb_rect,
                         CornerRadius::same(6),
-                        Stroke::new(1.0, theme::HAIRLINE_STRONG),
+                        Stroke::new(1.0, p.hairline_strong),
                         StrokeKind::Inside,
                     );
                 }
@@ -206,11 +207,20 @@ pub fn render_fullscreen_filmstrip_overlay(
             ui.set_width(screen.width());
             ui.set_height(FILMSTRIP_H);
             ui.multiply_opacity(alpha);
+            let p = theme::palette();
             let scrim_rect = Rect::from_min_size(
                 pos2(screen.left(), screen.bottom() - FILMSTRIP_H - 12.0),
                 vec2(screen.width(), FILMSTRIP_H + 12.0),
             );
-            theme::paint_vertical_scrim(ui.painter(), scrim_rect, 0, 210);
+            if p.is_dark {
+                theme::paint_vertical_scrim(ui.painter(), scrim_rect, 0, 210);
+            } else {
+                ui.painter().rect_filled(
+                    scrim_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(p.base_rgb[0], p.base_rgb[1], p.base_rgb[2], 225),
+                );
+            }
             egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
                 .inner_margin(egui::Margin::symmetric(10, 6))

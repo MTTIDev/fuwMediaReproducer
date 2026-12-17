@@ -18,11 +18,11 @@ use crate::gl_renderer::{FilterMode, MediaGlRenderer};
 use crate::i18n::{self, Language};
 use crate::image_loader::{decode_file, to_color_image, DecodedImage, ImageLoader};
 use crate::media::{
-    filter_indices, sort_items, spawn_scan, Filter, MediaItem, MediaKind, ScanResult, SortKey,
-    IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
+    filter_indices, format_time_ms, sort_items, spawn_scan, Filter, MediaItem, MediaKind,
+    ScanResult, SortKey, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use crate::scrub_preview::{PreviewFrame, ScrubPreviewManager};
-use crate::settings::{AppSettings, VideoEnhanceMode};
+use crate::settings::{AppSettings, ThemeMode, VideoEnhanceMode};
 use crate::theme::{self, Icon};
 use crate::thumbnails::ThumbnailManager;
 use crate::ui::empty_state;
@@ -116,6 +116,8 @@ pub struct FuwApp {
     scrub_pos: Option<f64>,
     scrub_was_playing: bool,
     scrub_live_preview: Option<PreviewFrame>,
+    canvas_scrub_active: bool,
+    canvas_scrub_anchor_t: f64,
     preview_card_anim: PreviewCardAnimState,
     hud_show_remaining: bool,
 
@@ -150,8 +152,10 @@ impl FuwApp {
         initial_path: Option<PathBuf>,
         early: EarlyLaunch,
     ) -> Self {
-        win_job::apply_dark_titlebar(cc, theme::BASE_RGB, theme::TEXT_HI_RGB);
-        theme::apply_theme(&cc.egui_ctx);
+        let settings = AppSettings::load();
+        theme::apply_theme(&cc.egui_ctx, settings.theme_mode);
+        let pal = theme::palette();
+        win_job::init_titlebar(cc, pal.is_dark, pal.base_rgb, pal.text_hi_rgb);
 
         let ctx = &cc.egui_ctx;
         let gl_renderer = cc
@@ -167,7 +171,6 @@ impl FuwApp {
         let mut image_loader = ImageLoader::new(ctx, 2, max_image_side);
         let thumbnails = ThumbnailManager::new(ctx, ffmpeg::available());
         let lang = i18n::load_saved();
-        let settings = AppSettings::load();
         let scrub_preview = ScrubPreviewManager::new(ctx);
         let (save_png_tx, save_png_rx) = unbounded();
 
@@ -252,6 +255,8 @@ impl FuwApp {
             scrub_pos: None,
             scrub_was_playing: false,
             scrub_live_preview: None,
+            canvas_scrub_active: false,
+            canvas_scrub_anchor_t: 0.0,
             preview_card_anim: PreviewCardAnimState::default(),
             hud_show_remaining: false,
 
@@ -308,6 +313,14 @@ impl FuwApp {
         self.audio_sink.as_ref().map(|s| s.mixer().clone())
     }
 
+    fn apply_theme_mode(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        self.settings.theme_mode = mode;
+        theme::apply_visuals(ctx, mode);
+        let p = theme::palette();
+        win_job::apply_window_theme(p.is_dark, p.base_rgb, p.text_hi_rgb);
+        self.settings.save();
+    }
+
     fn set_language(&mut self, lang: Language) {
         if self.lang != lang {
             self.lang = lang;
@@ -330,6 +343,8 @@ impl FuwApp {
         self.scrub_pos = None;
         self.scrub_was_playing = false;
         self.scrub_live_preview = None;
+        self.canvas_scrub_active = false;
+        self.canvas_scrub_anchor_t = 0.0;
         self.preview_card_anim.reset();
     }
 
@@ -1221,6 +1236,13 @@ impl FuwApp {
         if act.toggle_fullscreen {
             self.toggle_fullscreen(ctx);
         }
+        if act.toggle_theme {
+            let next = match self.settings.theme_mode {
+                ThemeMode::Dark => ThemeMode::Light,
+                ThemeMode::Light => ThemeMode::Dark,
+            };
+            self.apply_theme_mode(ctx, next);
+        }
         if act.request_delete {
             self.request_delete_current(ctx);
         }
@@ -1501,7 +1523,69 @@ impl FuwApp {
                 }
             }
 
-            if canvas_resp.dragged_by(PointerButton::Primary) {
+            if item.is_video() && self.viewport.is_fit() {
+                if canvas_resp.drag_started_by(PointerButton::Primary) {
+                    if let Some(vp) = &mut self.video_player {
+                        let start_t = vp.position();
+                        self.scrub_was_playing = vp.pause_for_scrub();
+                        self.canvas_scrub_active = true;
+                        self.canvas_scrub_anchor_t = start_t;
+                        self.scrub_pos = Some(start_t);
+                        let canvas_long = (canvas_rect.width().min(960.0) * ppp)
+                            .round()
+                            .clamp(480.0, 960.0) as u32;
+                        self.scrub_live_preview =
+                            self.scrub_preview.request_fine_scrub(start_t, canvas_long);
+                        self.last_activity = Instant::now();
+                    }
+                }
+                if self.canvas_scrub_active && canvas_resp.dragged_by(PointerButton::Primary) {
+                    let dur = self
+                        .video_player
+                        .as_ref()
+                        .map(|v| v.duration())
+                        .unwrap_or(0.0)
+                        .max(0.01);
+                    let dx = canvas_resp.drag_delta().x;
+                    let cur_t = self.scrub_pos.unwrap_or(self.canvas_scrub_anchor_t);
+                    let shift = ctx.input(|i| i.modifiers.shift);
+                    let base = (dur / (canvas_rect.width().max(400.0) as f64 * 4.0))
+                        .clamp(0.004, 0.040);
+                    let speed_mul = if shift {
+                        0.25
+                    } else {
+                        1.0 + ((dx.abs() - 4.0).max(0.0) as f64 / 14.0).min(3.0)
+                    };
+                    let new_t = (cur_t + dx as f64 * base * speed_mul).clamp(0.0, dur);
+                    self.scrub_pos = Some(new_t);
+                    self.last_activity = Instant::now();
+                    ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    let canvas_long = (canvas_rect.width().min(960.0) * ppp)
+                        .round()
+                        .clamp(480.0, 960.0) as u32;
+                    self.scrub_live_preview =
+                        self.scrub_preview.request_fine_scrub(new_t, canvas_long);
+                }
+                let stopped = self.canvas_scrub_active
+                    && (canvas_resp.drag_stopped_by(PointerButton::Primary)
+                        || !ctx.input(|i| i.pointer.button_down(PointerButton::Primary)));
+                if stopped {
+                    let final_t = self.scrub_pos.unwrap_or(self.canvas_scrub_anchor_t);
+                    if let Some(vp) = &mut self.video_player {
+                        vp.finish_scrub(final_t, self.scrub_was_playing);
+                    }
+                    self.canvas_scrub_active = false;
+                    self.scrub_was_playing = false;
+                    self.scrub_pos = None;
+                    self.scrub_live_preview = None;
+                    self.scrub_preview.end_hover();
+                } else if hud_alpha <= 0.05
+                    && canvas_resp.hovered()
+                    && !Popup::is_any_open(ctx)
+                {
+                    ctx.set_cursor_icon(CursorIcon::None);
+                }
+            } else if canvas_resp.dragged_by(PointerButton::Primary) {
                 self.viewport.pan_by(
                     canvas_resp.drag_delta(),
                     content,
@@ -1567,9 +1651,9 @@ impl FuwApp {
             };
 
             let show_live_scrub = item.is_video()
-                && self.scrub_pos.is_some()
-                && self.settings.scrub_live_canvas
-                && self.scrub_live_preview.is_some();
+                && self.scrub_live_preview.is_some()
+                && (self.canvas_scrub_active
+                    || (self.scrub_pos.is_some() && self.settings.scrub_live_canvas));
 
             if show_live_scrub {
                 if let Some(pf) = &self.scrub_live_preview {
@@ -1648,7 +1732,8 @@ impl FuwApp {
                 }
             }
         } else if let Some((msg, is_err)) = status_msg {
-            let color = if is_err { theme::DANGER } else { theme::TEXT_MID };
+            let p = theme::palette();
+            let color = if is_err { p.danger } else { p.text_mid };
             ui.painter_at(canvas_rect).text(
                 canvas_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1658,8 +1743,44 @@ impl FuwApp {
             );
         }
 
+        // Sleek floating top-center ms HUD pill while directly dragging video frame
+        if self.canvas_scrub_active {
+            if let Some(cur_t) = self.scrub_pos {
+                let p = theme::palette();
+                let delta = cur_t - self.canvas_scrub_anchor_t;
+                let sign = if delta >= 0.0 { "+" } else { "-" };
+                let label = format!("{}  ({sign}{:.3}s)", format_time_ms(cur_t), delta.abs());
+                egui::Area::new(Id::unique("canvas_scrub_ms_pill"))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .anchor(
+                        egui::Align2::CENTER_TOP,
+                        vec2(
+                            canvas_rect.center().x - ctx.viewport_rect().center().x,
+                            canvas_rect.top() + 16.0 - ctx.viewport_rect().top(),
+                        ),
+                    )
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.pill_dark)
+                            .stroke(Stroke::new(1.0, p.hairline_strong))
+                            .corner_radius(CornerRadius::same(16))
+                            .shadow(theme::shadow_e2())
+                            .inner_margin(egui::Margin::symmetric(14, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .font(theme::font_mono(12.5))
+                                        .color(p.pill_dark_text),
+                                );
+                            });
+                    });
+            }
+        }
+
         // Sleek floating side arrows (only appear near left/right edge or on hover)
         if self.filtered_indices.len() > 1 && canvas_rect.width() > 360.0 {
+            let p = theme::palette();
             let arrow_size = vec2(40.0, 72.0);
             let left_rect = Rect::from_center_size(
                 pos2(canvas_rect.left() + 28.0, canvas_rect.center().y),
@@ -1678,7 +1799,7 @@ impl FuwApp {
                     (false, left_rect, t.prev_tip, "studio_nav_prev"),
                     (true, right_rect, t.next_tip, "studio_nav_next"),
                 ] {
-                    let near = p_pos.is_some_and(|p| r.expand(56.0).contains(p));
+                    let near = p_pos.is_some_and(|pt| r.expand(56.0).contains(pt));
                     let edge_alpha = ctx.animate_bool_with_time(Id::unique(id_tag), near, 0.14);
                     if edge_alpha > 0.02 || near {
                         egui::Area::new(Id::unique(id_tag))
@@ -1691,15 +1812,15 @@ impl FuwApp {
                                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                                 }
                                 let bg = if resp.hovered() {
-                                    theme::SURFACE_3
+                                    p.surface_3
                                 } else {
-                                    theme::GLASS_FILL
+                                    p.glass_fill
                                 };
                                 ui.painter().rect(
                                     ar,
                                     CornerRadius::same(12),
                                     bg,
-                                    Stroke::new(1.0, theme::HAIRLINE_STRONG),
+                                    Stroke::new(1.0, p.hairline_strong),
                                     StrokeKind::Inside,
                                 );
                                 theme::paint_icon(
@@ -1710,7 +1831,7 @@ impl FuwApp {
                                     } else {
                                         Icon::ChevronLeft
                                     },
-                                    theme::TEXT_HI,
+                                    p.text_hi,
                                 );
                                 if resp.on_hover_text(tip).clicked() {
                                     if is_right {
@@ -1768,7 +1889,7 @@ impl FuwApp {
                 self.apply_hud_actions(hud_act, ctx);
             }
         } else {
-            // Image floating bottom-right toolbar
+            // Image draggable floating glass toolbar
             let img_act = hud::render_image_toolbar(
                 ctx,
                 canvas_rect,
@@ -1778,6 +1899,7 @@ impl FuwApp {
                 self.viewport.mode,
                 image_phys_scale,
                 &mut self.filter_mode,
+                &mut self.settings,
             );
             if img_act.interact_active {
                 *hud_interact_out = true;
@@ -1796,12 +1918,25 @@ impl FuwApp {
         }
     }
 
-    fn apply_settings_actions(&mut self, act: SettingsActions, _ctx: &egui::Context) {
-        if act.settings_changed {
+    fn apply_settings_actions(&mut self, act: SettingsActions, ctx: &egui::Context) {
+        if act.theme_changed {
+            self.apply_theme_mode(ctx, self.settings.theme_mode);
+        }
+        if act.reset_hud_positions {
+            self.settings.video_hud_pos = None;
+            self.settings.image_hud_pos = None;
+            self.settings.save();
+            self.toasts
+                .push(self.lang.t().bars_reset_toast, ToastKind::Info);
+        }
+        if act.settings_changed && !act.theme_changed {
             if self.settings.video_enhance_mode != VideoEnhanceMode::Off {
                 self.filter_mode = FilterMode::SharpLanczos;
             }
             self.settings.save();
+        } else if act.settings_changed && self.settings.video_enhance_mode != VideoEnhanceMode::Off
+        {
+            self.filter_mode = FilterMode::SharpLanczos;
         }
         if act.scrub_changed {
             if let Some(vp) = &self.video_player {
@@ -2198,17 +2333,18 @@ impl eframe::App for FuwApp {
 
         // Drag-and-drop full-window overlay
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            let p = theme::palette();
             let screen = ctx.viewport_rect();
             egui::Area::new(Id::unique("studio_drop_overlay"))
                 .order(Order::Foreground)
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     let painter = ui.painter();
-                    painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(180));
+                    painter.rect_filled(screen, CornerRadius::ZERO, p.backdrop);
                     painter.rect_stroke(
                         screen.shrink(16.0),
                         CornerRadius::same(16),
-                        Stroke::new(2.0, theme::ACCENT),
+                        Stroke::new(2.0, p.accent),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -2216,7 +2352,7 @@ impl eframe::App for FuwApp {
                         egui::Align2::CENTER_CENTER,
                         t.drop_overlay_msg,
                         theme::font_semibold(22.0),
-                        theme::TEXT_HI,
+                        p.text_hi,
                     );
                 });
         }
@@ -2279,10 +2415,11 @@ fn srgb_u8_to_linear(c: u8) -> f32 {
 }
 
 fn bg_canvas_linear() -> [f32; 3] {
+    let c = theme::palette().canvas;
     [
-        srgb_u8_to_linear(theme::CANVAS.r()),
-        srgb_u8_to_linear(theme::CANVAS.g()),
-        srgb_u8_to_linear(theme::CANVAS.b()),
+        srgb_u8_to_linear(c.r()),
+        srgb_u8_to_linear(c.g()),
+        srgb_u8_to_linear(c.b()),
     ]
 }
 

@@ -100,6 +100,7 @@ pub fn show_seek_bar(
     };
 
     // Paint the track layers.
+    let p = theme::palette();
     let active = resp.hovered() || resp.dragged();
     let hover_anim = ui
         .ctx()
@@ -113,8 +114,8 @@ pub fn show_seek_bar(
     let track_r = CornerRadius::same((track_h * 0.5).ceil() as u8);
     let painter = ui.painter();
 
-    // Base rail: white 18%.
-    painter.rect_filled(track_rect, track_r, Color32::from_white_alpha(46));
+    // Base rail.
+    painter.rect_filled(track_rect, track_r, p.track_rail);
 
     // Faint 1 px storyboard warm-up progress line below track while warming.
     if storyboard_frac > 0.0 && storyboard_frac < 0.995 {
@@ -126,10 +127,10 @@ pub fn show_seek_bar(
                 sb_y + 1.0,
             ),
         );
-        painter.rect_filled(sb_rect, CornerRadius::ZERO, Color32::from_white_alpha(55));
+        painter.rect_filled(sb_rect, CornerRadius::ZERO, p.track_ghost);
     }
 
-    // Hover ghost fill: white 30% from 0 to cursor.
+    // Hover ghost fill from 0 to cursor.
     if let Some(ht) = hover_t {
         let hf = (ht / dur).clamp(0.0, 1.0) as f32;
         if hf > 0.001 {
@@ -140,7 +141,7 @@ pub fn show_seek_bar(
                     track_rect.bottom(),
                 ),
             );
-            painter.rect_filled(ghost_rect, track_r, Color32::from_white_alpha(76));
+            painter.rect_filled(ghost_rect, track_r, p.track_ghost);
         }
     }
 
@@ -149,10 +150,10 @@ pub fn show_seek_bar(
     let thumb_x = track_rect.left() + track_rect.width() * frac;
     if frac > 0.001 {
         let el_rect = Rect::from_min_max(track_rect.min, pos2(thumb_x, track_rect.bottom()));
-        painter.rect_filled(el_rect, track_r, theme::ACCENT);
+        painter.rect_filled(el_rect, track_r, p.accent);
     }
 
-    // Hover / Drag circular white thumb with dark shadow halo.
+    // Hover / Drag circular white thumb with shadow halo.
     let thumb_r = hover_anim * egui::lerp(6.0..=7.0, drag_anim);
     if thumb_r > 0.5 {
         let c = Pos2::new(thumb_x, track_rect.center().y);
@@ -170,7 +171,8 @@ pub fn show_seek_bar(
     }
 }
 
-/// Renders the floating scrub preview card cleanly 12 px above `track_rect`,
+/// Renders the floating scrub preview card cleanly 12 px above `track_rect`
+/// (flipping cleanly below `hud_rect` if the user docked the HUD near the top edge),
 /// clamped 8 px inside `canvas_rect`, with smooth fade-in, tier upgrade crossfade,
 /// shimmer skeleton while awaiting decode, and overlapping monospace timecode pill.
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +180,7 @@ pub fn render_scrub_preview_card(
     ctx: &egui::Context,
     anim: &mut PreviewCardAnimState,
     canvas_rect: Rect,
+    hud_rect: Rect,
     track_rect: Rect,
     target_t: f64,
     duration: f64,
@@ -187,6 +190,7 @@ pub fn render_scrub_preview_card(
     hdr_fallback: bool,
     texts: &Texts,
 ) {
+    let p = theme::palette();
     let dur = duration.max(0.01);
     let frac = (target_t / dur).clamp(0.0, 1.0) as f32;
     let cursor_x = track_rect.left() + track_rect.width() * frac;
@@ -203,7 +207,14 @@ pub fn render_scrub_preview_card(
 
     let x = (cursor_x - card_w * 0.5)
         .clamp(canvas_rect.left() + 8.0, (canvas_rect.right() - card_w - 8.0).max(canvas_rect.left() + 8.0));
-    let y = (track_rect.top() - 12.0 - card_h).max(canvas_rect.top() + 8.0);
+    let above_y = track_rect.top() - 12.0 - card_h;
+    let y = if above_y >= canvas_rect.top() + 8.0 {
+        above_y
+    } else {
+        let below_y = hud_rect.bottom() + 12.0;
+        let max_y = (canvas_rect.bottom() - card_h - 8.0).max(canvas_rect.top() + 8.0);
+        below_y.min(max_y)
+    };
 
     let now = Instant::now();
     anim.visible_since.get_or_insert(now);
@@ -235,8 +246,8 @@ pub fn render_scrub_preview_card(
         .show(ctx, |ui| {
             ui.multiply_opacity(appear_t);
             egui::Frame::new()
-                .fill(theme::SURFACE_2)
-                .stroke(Stroke::new(1.0, theme::HAIRLINE_STRONG))
+                .fill(p.popover_fill)
+                .stroke(Stroke::new(1.0, p.hairline_strong))
                 .corner_radius(CornerRadius::same(theme::R_PREVIEW))
                 .shadow(theme::shadow_e3())
                 .inner_margin(Margin::same(pad as i8))
@@ -286,23 +297,23 @@ pub fn render_scrub_preview_card(
                         ui.painter().rect_filled(
                             badge_rect,
                             CornerRadius::same(9),
-                            theme::PILL_DARK,
+                            p.pill_dark,
                         );
                         ui.painter().text(
                             badge_rect.center(),
                             Align2::CENTER_CENTER,
                             lbl,
                             theme::font_mono(10.0),
-                            theme::TEXT_HI,
+                            p.pill_dark_text,
                         );
                     }
 
                     // Tier subtle indicator dot at top-right of preview.
                     if let Some(pf) = preview {
                         let dot_c = match pf.tier {
-                            PreviewTier::Exact => theme::SUCCESS,
-                            PreviewTier::Fresh => theme::ACCENT,
-                            PreviewTier::Storyboard => theme::TEXT_LO,
+                            PreviewTier::Exact => p.success,
+                            PreviewTier::Fresh => p.accent,
+                            PreviewTier::Storyboard => p.text_lo,
                         };
                         ui.painter()
                             .circle_filled(pos2(img_rect.right() - 8.0, img_rect.top() + 8.0), 3.0, dot_c);
@@ -313,7 +324,7 @@ pub fn render_scrub_preview_card(
                     let tc_galley = ui.painter().layout_no_wrap(
                         tc_str,
                         theme::font_mono(12.0),
-                        theme::TEXT_HI,
+                        p.pill_dark_text,
                     );
                     let pill_w = tc_galley.size().x + 16.0;
                     let pill_h = 20.0;
@@ -324,8 +335,8 @@ pub fn render_scrub_preview_card(
                     ui.painter().rect(
                         pill_rect,
                         CornerRadius::same(10),
-                        theme::PILL_DARK,
-                        Stroke::new(1.0, theme::HAIRLINE),
+                        p.pill_dark,
+                        Stroke::new(1.0, p.hairline),
                         StrokeKind::Inside,
                     );
                     ui.painter().galley(
@@ -334,7 +345,7 @@ pub fn render_scrub_preview_card(
                             pill_rect.center().y - tc_galley.size().y * 0.5,
                         ),
                         tc_galley,
-                        theme::TEXT_HI,
+                        p.pill_dark_text,
                     );
                     ui.add_space(4.0);
                 });

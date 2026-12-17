@@ -2,6 +2,30 @@
 
 use std::path::{Path, PathBuf};
 
+/// Studio UI color theme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "light" => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        }
+    }
+}
+
 /// Real-time enhancement strategy for video playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VideoEnhanceMode {
@@ -64,9 +88,30 @@ fn clamp_finite(val: f32, default: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+#[inline]
+fn sanitize_norm_pos(pos: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    let [x, y] = pos?;
+    if x.is_finite() && y.is_finite() {
+        Some([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])
+    } else {
+        None
+    }
+}
+
+fn parse_norm_pos(val: Option<&serde_json::Value>) -> Option<[f32; 2]> {
+    let arr = val?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64()? as f32;
+    let y = arr[1].as_f64()? as f32;
+    sanitize_norm_pos(Some([x, y]))
+}
+
 /// Application settings persisted locally as JSON (never synced to any server).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppSettings {
+    pub theme_mode: ThemeMode,
     pub video_enhance_mode: VideoEnhanceMode,
     pub video_restore_strength: f32,
 
@@ -74,18 +119,25 @@ pub struct AppSettings {
     pub scrub_disk_cache: bool,
     pub scrub_live_canvas: bool,
 
+    pub video_hud_pos: Option<[f32; 2]>,
+    pub image_hud_pos: Option<[f32; 2]>,
+
     pub skip_delete_confirm: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            theme_mode: ThemeMode::Dark,
             video_enhance_mode: VideoEnhanceMode::Off,
             video_restore_strength: 0.65,
 
             scrub_density: StoryboardDensity::Standard,
             scrub_disk_cache: false,
             scrub_live_canvas: true,
+
+            video_hud_pos: None,
+            image_hud_pos: None,
 
             skip_delete_confirm: false,
         }
@@ -102,17 +154,22 @@ impl AppSettings {
             0.0,
             1.0,
         );
+        self.video_hud_pos = sanitize_norm_pos(self.video_hud_pos);
+        self.image_hud_pos = sanitize_norm_pos(self.image_hud_pos);
         self
     }
 
     pub fn to_json_string(&self) -> String {
         let s = self.sanitized();
         let val = serde_json::json!({
+            "theme_mode": s.theme_mode.as_str(),
             "video_enhance_mode": s.video_enhance_mode.as_str(),
             "video_restore_strength": s.video_restore_strength,
             "scrub_density": s.scrub_density.as_str(),
             "scrub_disk_cache": s.scrub_disk_cache,
             "scrub_live_canvas": s.scrub_live_canvas,
+            "video_hud_pos": s.video_hud_pos,
+            "image_hud_pos": s.image_hud_pos,
             "skip_delete_confirm": s.skip_delete_confirm,
         });
         serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
@@ -123,6 +180,9 @@ impl AppSettings {
             return Self::default();
         };
         let mut s = Self::default();
+        if let Some(tm) = val.get("theme_mode").and_then(|v| v.as_str()) {
+            s.theme_mode = ThemeMode::from_str_lossy(tm);
+        }
         if let Some(vm) = val.get("video_enhance_mode").and_then(|v| v.as_str()) {
             s.video_enhance_mode = VideoEnhanceMode::from_str_lossy(vm);
         }
@@ -138,6 +198,8 @@ impl AppSettings {
         if let Some(lc) = val.get("scrub_live_canvas").and_then(|v| v.as_bool()) {
             s.scrub_live_canvas = lc;
         }
+        s.video_hud_pos = parse_norm_pos(val.get("video_hud_pos"));
+        s.image_hud_pos = parse_norm_pos(val.get("image_hud_pos"));
         if let Some(sk) = val.get("skip_delete_confirm").and_then(|v| v.as_bool()) {
             s.skip_delete_confirm = sk;
         }
@@ -188,19 +250,25 @@ mod tests {
     #[test]
     fn defaults_and_round_trip() {
         let def = AppSettings::default();
+        assert_eq!(def.theme_mode, ThemeMode::Dark);
         assert_eq!(def.video_enhance_mode, VideoEnhanceMode::Off);
         assert!((def.video_restore_strength - 0.65).abs() < 1e-6);
         assert_eq!(def.scrub_density, StoryboardDensity::Standard);
         assert!(!def.scrub_disk_cache);
         assert!(def.scrub_live_canvas);
+        assert_eq!(def.video_hud_pos, None);
+        assert_eq!(def.image_hud_pos, None);
         assert!(!def.skip_delete_confirm);
 
         let custom = AppSettings {
+            theme_mode: ThemeMode::Light,
             video_enhance_mode: VideoEnhanceMode::GpuRestore,
             video_restore_strength: 0.80,
             scrub_density: StoryboardDensity::Dense,
             scrub_disk_cache: true,
             scrub_live_canvas: false,
+            video_hud_pos: Some([0.25, 0.85]),
+            image_hud_pos: Some([0.90, 0.15]),
             skip_delete_confirm: true,
         };
         let parsed = AppSettings::from_json_str(&custom.to_json_string());
@@ -217,17 +285,21 @@ mod tests {
     #[test]
     fn clamps_and_handles_corrupt_json() {
         let parsed = AppSettings::from_json_str(
-            r#"{"video_enhance_mode":"bogus","video_restore_strength":-1.0}"#,
+            r#"{"theme_mode":"light","video_enhance_mode":"bogus","video_restore_strength":-1.0,"video_hud_pos":[-0.4,1.7]}"#,
         );
+        assert_eq!(parsed.theme_mode, ThemeMode::Light);
         assert_eq!(parsed.video_enhance_mode, VideoEnhanceMode::Off);
         assert!(parsed.video_restore_strength.abs() < 1e-6);
+        assert_eq!(parsed.video_hud_pos, Some([0.0, 1.0]));
 
         let nan_sanitized = AppSettings {
             video_restore_strength: f32::NEG_INFINITY,
+            image_hud_pos: Some([f32::NAN, 0.5]),
             ..Default::default()
         }
         .sanitized();
         assert!((nan_sanitized.video_restore_strength - 0.65).abs() < 1e-6);
+        assert_eq!(nan_sanitized.image_hud_pos, None);
 
         assert_eq!(AppSettings::from_json_str("{not json!!"), AppSettings::default());
     }

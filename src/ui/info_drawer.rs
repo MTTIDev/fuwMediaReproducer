@@ -47,6 +47,7 @@ pub fn render_info_drawer(
         request_delete: false,
     };
 
+    let p = theme::palette();
     let ppp = ctx.pixels_per_point();
     let expanded_before = *show_info;
     let panel_resp = egui::Panel::right("studio_info_drawer")
@@ -60,7 +61,7 @@ pub fn render_info_drawer(
                 ui.label(
                     RichText::new(t.details_heading)
                         .font(theme::font_semibold(15.0))
-                        .color(theme::TEXT_HI),
+                        .color(p.text_hi),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, t.discard_btn, false).clicked() {
@@ -71,7 +72,7 @@ pub fn render_info_drawer(
             ui.add_space(6.0);
 
             let Some(item) = current_item else {
-                ui.label(RichText::new(t.no_file_selected).color(theme::TEXT_MID));
+                ui.label(RichText::new(t.no_file_selected).color(p.text_mid));
                 return;
             };
 
@@ -80,7 +81,7 @@ pub fn render_info_drawer(
                 ui.label(
                     RichText::new(&item.name)
                         .font(theme::font_semibold(14.0))
-                        .color(theme::TEXT_HI),
+                        .color(p.text_hi),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -88,7 +89,7 @@ pub fn render_info_drawer(
                     ui.label(
                         RichText::new(middle_ellipsis(&path_str, 34))
                             .font(theme::font_mono(11.0))
-                            .color(theme::TEXT_LO),
+                            .color(p.text_lo),
                     )
                     .on_hover_text(path_str.as_ref());
                     if icon_button(ui, Icon::Copy, t.copy_path_btn, false).clicked() {
@@ -104,16 +105,16 @@ pub fn render_info_drawer(
                     ui.label(
                         RichText::new(label.to_uppercase())
                             .font(theme::font_semibold(10.0))
-                            .color(theme::TEXT_LO),
+                            .color(p.text_lo),
                     );
                     if mono {
                         ui.label(
                             RichText::new(value)
                                 .font(theme::font_mono(12.0))
-                                .color(theme::TEXT_HI),
+                                .color(p.text_hi),
                         );
                     } else {
-                        ui.label(RichText::new(value).color(theme::TEXT_HI));
+                        ui.label(RichText::new(value).color(p.text_hi));
                     }
                     ui.end_row();
                 };
@@ -240,13 +241,18 @@ pub fn render_info_drawer(
                     if let Some(vi) = &vp.info {
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            mono_badge(ui, vi.matrix.label(), theme::SURFACE_3, theme::TEXT_HI);
-                            mono_badge(ui, vi.range.label(lang), theme::SURFACE_3, theme::TEXT_MID);
+                            mono_badge(ui, vi.matrix.label(), p.surface_3, p.text_hi);
+                            mono_badge(ui, vi.range.label(lang), p.surface_3, p.text_mid);
                             if vi.is_hdr {
-                                mono_badge(ui, "HDR10→SDR", theme::ACCENT_TINT, theme::ACCENT_HOVER);
+                                mono_badge(
+                                    ui,
+                                    "HDR10→SDR",
+                                    p.accent_tint,
+                                    if p.is_dark { p.accent_hover } else { p.accent },
+                                );
                             }
                             if vi.sar_corrected {
-                                mono_badge(ui, "SAR", theme::SURFACE_3, theme::TEXT_MID);
+                                mono_badge(ui, "SAR", p.surface_3, p.text_mid);
                             }
                         });
                     }
@@ -270,7 +276,7 @@ pub fn render_info_drawer(
                         egui::CollapsingHeader::new(
                             RichText::new(t.exif_heading)
                                 .font(theme::font_semibold(12.5))
-                                .color(theme::TEXT_HI),
+                                .color(p.text_hi),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
@@ -283,9 +289,9 @@ pub fn render_info_drawer(
                                         ui.label(
                                             RichText::new(k.label(lang).to_uppercase())
                                                 .font(theme::font_semibold(10.0))
-                                                .color(theme::TEXT_LO),
+                                                .color(p.text_lo),
                                         );
-                                        ui.label(RichText::new(v).color(theme::TEXT_HI));
+                                        ui.label(RichText::new(v).color(p.text_hi));
                                         ui.end_row();
                                     }
                                 });
@@ -304,7 +310,7 @@ pub fn render_info_drawer(
                         act.show_in_explorer = true;
                     }
                     if ui
-                        .button(RichText::new(t.trash_btn).color(theme::DANGER))
+                        .button(RichText::new(t.trash_btn).color(p.danger))
                         .clicked()
                     {
                         act.request_delete = true;

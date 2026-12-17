@@ -1,5 +1,6 @@
-//! Studio dark design system, typography (Inter + JetBrains Mono), and crisp vector icons.
+//! Studio dark & light design system, typography (Inter + JetBrains Mono), and crisp vector icons.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -10,53 +11,185 @@ use eframe::egui::{
 use eframe::egui::style::{ScrollStyle, WidgetVisuals};
 use eframe::epaint::Vertex;
 
+use crate::settings::ThemeMode;
+
 // ============================================================================
-// Design Tokens
+// Design Tokens (Dynamic Dark / Light Palette)
 // ============================================================================
 
-pub const CANVAS: Color32 = Color32::from_rgb(9, 10, 12); // #090A0C
-pub const BASE: Color32 = Color32::from_rgb(15, 17, 20); // #0F1114
-pub const BASE_RGB: [u8; 3] = [15, 17, 20];
-pub const SURFACE_1: Color32 = Color32::from_rgb(21, 24, 29); // #15181D
-pub const SURFACE_2: Color32 = Color32::from_rgb(28, 32, 39); // #1C2027
-pub const SURFACE_3: Color32 = Color32::from_rgb(37, 42, 51); // #252A33
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub is_dark: bool,
+    pub canvas: Color32,
+    pub base: Color32,
+    pub base_rgb: [u8; 3],
+    pub surface_1: Color32,
+    pub surface_2: Color32,
+    pub surface_3: Color32,
+    pub card_fill: Color32,
+    pub popover_fill: Color32,
 
-pub const HOVER: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 15);
-pub const PRESSED: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
-pub const HAIRLINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 18);
-pub const HAIRLINE_STRONG: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 31);
+    pub hover: Color32,
+    pub pressed: Color32,
+    pub hairline: Color32,
+    pub hairline_strong: Color32,
 
-pub const TEXT_HI: Color32 = Color32::from_rgb(237, 239, 243); // #EDEFF3
-pub const TEXT_HI_RGB: [u8; 3] = [237, 239, 243];
-pub const TEXT_MID: Color32 = Color32::from_rgb(161, 167, 179); // #A1A7B3
-pub const TEXT_LO: Color32 = Color32::from_rgb(108, 115, 128); // #6C7380
-pub const TEXT_DISABLED: Color32 = Color32::from_rgb(71, 77, 88); // #474D58
+    pub text_hi: Color32,
+    pub text_hi_rgb: [u8; 3],
+    pub text_mid: Color32,
+    pub text_lo: Color32,
+    pub text_disabled: Color32,
 
-pub const ACCENT: Color32 = Color32::from_rgb(76, 141, 255); // #4C8DFF
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(111, 163, 255); // #6FA3FF
-pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(59, 118, 224); // #3B76E0
-pub const ACCENT_TINT: Color32 = Color32::from_rgba_unmultiplied_const(76, 141, 255, 41);
-pub const ACCENT_RING: Color32 = Color32::from_rgba_unmultiplied_const(76, 141, 255, 140);
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub accent_pressed: Color32,
+    pub accent_tint: Color32,
+    pub accent_ring: Color32,
+
+    pub success: Color32,
+    pub warning: Color32,
+    pub danger: Color32,
+    pub danger_fill: Color32,
+
+    pub glass_fill: Color32,
+    pub glass_edge: Color32,
+    pub glass_highlight: Color32,
+    pub pill_dark: Color32,
+    pub pill_dark_text: Color32,
+    pub backdrop: Color32,
+
+    pub track_rail: Color32,
+    pub track_ghost: Color32,
+    pub play_btn_idle: Color32,
+
+    pub shadow_e1_a: u8,
+    pub shadow_e2_a: u8,
+    pub shadow_e3_a: u8,
+    pub shadow_e4_a: u8,
+}
+
+pub const DARK_PALETTE: ThemePalette = ThemePalette {
+    is_dark: true,
+    canvas: Color32::from_rgb(9, 10, 12),
+    base: Color32::from_rgb(15, 17, 20),
+    base_rgb: [15, 17, 20],
+    surface_1: Color32::from_rgb(21, 24, 29),
+    surface_2: Color32::from_rgb(28, 32, 39),
+    surface_3: Color32::from_rgb(37, 42, 51),
+    card_fill: Color32::from_rgb(28, 32, 39),
+    popover_fill: Color32::from_rgb(28, 32, 39),
+
+    hover: Color32::from_rgba_unmultiplied_const(255, 255, 255, 16),
+    pressed: Color32::from_rgba_unmultiplied_const(255, 255, 255, 28),
+    hairline: Color32::from_rgba_unmultiplied_const(255, 255, 255, 20),
+    hairline_strong: Color32::from_rgba_unmultiplied_const(255, 255, 255, 36),
+
+    text_hi: Color32::from_rgb(237, 239, 243),
+    text_hi_rgb: [237, 239, 243],
+    text_mid: Color32::from_rgb(161, 167, 179),
+    text_lo: Color32::from_rgb(108, 115, 128),
+    text_disabled: Color32::from_rgb(71, 77, 88),
+
+    accent: Color32::from_rgb(76, 141, 255),
+    accent_hover: Color32::from_rgb(111, 163, 255),
+    accent_pressed: Color32::from_rgb(59, 118, 224),
+    accent_tint: Color32::from_rgba_unmultiplied_const(76, 141, 255, 41),
+    accent_ring: Color32::from_rgba_unmultiplied_const(76, 141, 255, 140),
+
+    success: Color32::from_rgb(52, 211, 153),
+    warning: Color32::from_rgb(251, 191, 36),
+    danger: Color32::from_rgb(248, 113, 113),
+    danger_fill: Color32::from_rgb(239, 68, 68),
+
+    glass_fill: Color32::from_rgba_unmultiplied_const(14, 17, 22, 216),
+    glass_edge: Color32::from_rgba_unmultiplied_const(255, 255, 255, 26),
+    glass_highlight: Color32::from_rgba_unmultiplied_const(255, 255, 255, 14),
+    pill_dark: Color32::from_rgba_unmultiplied_const(0, 0, 0, 185),
+    pill_dark_text: Color32::WHITE,
+    backdrop: Color32::from_rgba_unmultiplied_const(0, 0, 0, 140),
+
+    track_rail: Color32::from_rgba_unmultiplied_const(255, 255, 255, 48),
+    track_ghost: Color32::from_rgba_unmultiplied_const(255, 255, 255, 80),
+    play_btn_idle: Color32::from_rgba_unmultiplied_const(255, 255, 255, 20),
+
+    shadow_e1_a: 102,
+    shadow_e2_a: 140,
+    shadow_e3_a: 153,
+    shadow_e4_a: 178,
+};
+
+pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
+    is_dark: false,
+    canvas: Color32::from_rgb(238, 241, 245),
+    base: Color32::from_rgb(247, 248, 250),
+    base_rgb: [247, 248, 250],
+    surface_1: Color32::from_rgb(255, 255, 255),
+    surface_2: Color32::from_rgb(241, 244, 248),
+    surface_3: Color32::from_rgb(226, 232, 240),
+    card_fill: Color32::from_rgb(248, 250, 252),
+    popover_fill: Color32::from_rgb(255, 255, 255),
+
+    hover: Color32::from_rgba_unmultiplied_const(15, 23, 42, 14),
+    pressed: Color32::from_rgba_unmultiplied_const(15, 23, 42, 26),
+    hairline: Color32::from_rgba_unmultiplied_const(15, 23, 42, 24),
+    hairline_strong: Color32::from_rgba_unmultiplied_const(15, 23, 42, 42),
+
+    text_hi: Color32::from_rgb(15, 23, 42),
+    text_hi_rgb: [15, 23, 42],
+    text_mid: Color32::from_rgb(71, 85, 105),
+    text_lo: Color32::from_rgb(100, 116, 139),
+    text_disabled: Color32::from_rgb(148, 163, 184),
+
+    accent: Color32::from_rgb(37, 99, 235),
+    accent_hover: Color32::from_rgb(29, 78, 216),
+    accent_pressed: Color32::from_rgb(30, 64, 175),
+    accent_tint: Color32::from_rgba_unmultiplied_const(37, 99, 235, 28),
+    accent_ring: Color32::from_rgba_unmultiplied_const(37, 99, 235, 130),
+
+    success: Color32::from_rgb(5, 150, 105),
+    warning: Color32::from_rgb(217, 119, 6),
+    danger: Color32::from_rgb(220, 38, 38),
+    danger_fill: Color32::from_rgb(220, 38, 38),
+
+    glass_fill: Color32::from_rgba_unmultiplied_const(255, 255, 255, 234),
+    glass_edge: Color32::from_rgba_unmultiplied_const(15, 23, 42, 28),
+    glass_highlight: Color32::from_rgba_unmultiplied_const(255, 255, 255, 160),
+    pill_dark: Color32::from_rgba_unmultiplied_const(15, 23, 42, 204),
+    pill_dark_text: Color32::WHITE,
+    backdrop: Color32::from_rgba_unmultiplied_const(15, 23, 42, 96),
+
+    track_rail: Color32::from_rgba_unmultiplied_const(15, 23, 42, 42),
+    track_ghost: Color32::from_rgba_unmultiplied_const(15, 23, 42, 74),
+    play_btn_idle: Color32::from_rgba_unmultiplied_const(15, 23, 42, 18),
+
+    shadow_e1_a: 24,
+    shadow_e2_a: 38,
+    shadow_e3_a: 48,
+    shadow_e4_a: 64,
+};
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub fn current_mode() -> ThemeMode {
+    if ACTIVE_THEME.load(Ordering::Relaxed) == 1 {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    }
+}
+
+#[inline]
+pub fn palette() -> &'static ThemePalette {
+    if ACTIVE_THEME.load(Ordering::Relaxed) == 1 {
+        &LIGHT_PALETTE
+    } else {
+        &DARK_PALETTE
+    }
+}
 
 pub const AI: Color32 = Color32::from_rgb(167, 139, 250); // #A78BFA
 pub const AI_2: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8
-pub const AI_TINT: Color32 = Color32::from_rgba_unmultiplied_const(167, 139, 250, 41);
-
-pub const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153); // #34D399
-pub const WARNING: Color32 = Color32::from_rgb(251, 191, 36); // #FBBF24
-pub const DANGER: Color32 = Color32::from_rgb(248, 113, 113); // #F87171
-pub const DANGER_FILL: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444
-
-pub const GLASS_FILL: Color32 = Color32::from_rgba_unmultiplied_const(12, 14, 18, 199);
-pub const GLASS_EDGE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 20);
-pub const GLASS_HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 13);
-pub const PILL_DARK: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 178);
-pub const BACKDROP: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 140);
-
-// Legacy aliases kept for compatibility with callers if needed.
-pub const BG_CANVAS: Color32 = CANVAS;
-pub const BORDER_SUBTLE: Color32 = HAIRLINE;
-pub const TEXT_MUTED: Color32 = TEXT_MID;
 
 pub const R_CTRL: u8 = 8;
 pub const R_POPOVER: u8 = 10;
@@ -70,7 +203,7 @@ pub fn shadow_e1() -> Shadow {
         offset: [0, 1],
         blur: 3,
         spread: 0,
-        color: Color32::from_black_alpha(102),
+        color: Color32::from_black_alpha(palette().shadow_e1_a),
     }
 }
 
@@ -79,7 +212,7 @@ pub fn shadow_e2() -> Shadow {
         offset: [0, 8],
         blur: 24,
         spread: 0,
-        color: Color32::from_black_alpha(140),
+        color: Color32::from_black_alpha(palette().shadow_e2_a),
     }
 }
 
@@ -88,7 +221,7 @@ pub fn shadow_e3() -> Shadow {
         offset: [0, 12],
         blur: 32,
         spread: 2,
-        color: Color32::from_black_alpha(153),
+        color: Color32::from_black_alpha(palette().shadow_e3_a),
     }
 }
 
@@ -97,7 +230,7 @@ pub fn shadow_e4() -> Shadow {
         offset: [0, 24],
         blur: 64,
         spread: 0,
-        color: Color32::from_black_alpha(178),
+        color: Color32::from_black_alpha(palette().shadow_e4_a),
     }
 }
 
@@ -146,10 +279,8 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// Applies bundled Inter + JetBrains Mono typography (preserving egui default fallback
-/// fonts for emojis and CJK filenames) and configures the studio dark design system.
-pub fn apply_theme(ctx: &egui::Context) {
-    ctx.set_theme(ThemePreference::Dark);
-
+/// fonts for emojis and CJK filenames) and configures the active Dark/Light studio visuals.
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let mut fonts = FontDefinitions::default();
     let default_prop = fonts
         .families
@@ -208,56 +339,70 @@ pub fn apply_theme(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Monospace, mono);
 
     ctx.set_fonts(fonts);
+    apply_visuals(ctx, mode);
+}
 
-    let mut visuals = Visuals::dark();
-    visuals.window_fill = SURFACE_1;
-    visuals.panel_fill = BASE;
-    visuals.faint_bg_color = SURFACE_1;
-    visuals.extreme_bg_color = CANVAS;
-    visuals.window_stroke = Stroke::new(1.0, HAIRLINE);
+/// Switches live between Dark and Light studio palettes without reloading fonts.
+pub fn apply_visuals(ctx: &egui::Context, mode: ThemeMode) {
+    ACTIVE_THEME.store(if mode == ThemeMode::Light { 1 } else { 0 }, Ordering::Relaxed);
+    ctx.set_theme(match mode {
+        ThemeMode::Dark => ThemePreference::Dark,
+        ThemeMode::Light => ThemePreference::Light,
+    });
+    let p = palette();
+
+    let mut visuals = match mode {
+        ThemeMode::Dark => Visuals::dark(),
+        ThemeMode::Light => Visuals::light(),
+    };
+    visuals.window_fill = p.surface_1;
+    visuals.panel_fill = p.base;
+    visuals.faint_bg_color = p.surface_1;
+    visuals.extreme_bg_color = p.canvas;
+    visuals.window_stroke = Stroke::new(1.0, p.hairline);
     visuals.window_corner_radius = CornerRadius::same(R_CARD);
     visuals.menu_corner_radius = CornerRadius::same(R_POPOVER);
     visuals.window_shadow = shadow_e4();
     visuals.popup_shadow = shadow_e2();
-    visuals.selection.bg_fill = ACCENT_TINT;
-    visuals.selection.stroke = Stroke::new(1.2, ACCENT);
-    visuals.weak_text_color = Some(TEXT_MID);
-    visuals.hyperlink_color = ACCENT_HOVER;
-    visuals.warn_fg_color = WARNING;
-    visuals.error_fg_color = DANGER;
+    visuals.selection.bg_fill = p.accent_tint;
+    visuals.selection.stroke = Stroke::new(1.2, p.accent);
+    visuals.weak_text_color = Some(p.text_mid);
+    visuals.hyperlink_color = p.accent_hover;
+    visuals.warn_fg_color = p.warning;
+    visuals.error_fg_color = p.danger;
     visuals.slider_trailing_fill = true;
 
     let ctrl_cr = CornerRadius::same(R_CTRL);
     visuals.widgets.noninteractive = WidgetVisuals {
-        bg_fill: SURFACE_1,
-        weak_bg_fill: SURFACE_1,
-        bg_stroke: Stroke::new(1.0, HAIRLINE),
+        bg_fill: p.surface_1,
+        weak_bg_fill: p.surface_1,
+        bg_stroke: Stroke::new(1.0, p.hairline),
         corner_radius: ctrl_cr,
-        fg_stroke: Stroke::new(1.0, TEXT_MID),
+        fg_stroke: Stroke::new(1.0, p.text_mid),
         expansion: 0.0,
     };
     visuals.widgets.inactive = WidgetVisuals {
-        bg_fill: SURFACE_2,
-        weak_bg_fill: SURFACE_2,
-        bg_stroke: Stroke::new(1.0, HAIRLINE),
+        bg_fill: p.surface_2,
+        weak_bg_fill: p.surface_2,
+        bg_stroke: Stroke::new(1.0, p.hairline),
         corner_radius: ctrl_cr,
-        fg_stroke: Stroke::new(1.2, TEXT_HI),
+        fg_stroke: Stroke::new(1.2, p.text_hi),
         expansion: 0.0,
     };
     visuals.widgets.hovered = WidgetVisuals {
-        bg_fill: SURFACE_3,
-        weak_bg_fill: SURFACE_3,
-        bg_stroke: Stroke::new(1.0, HAIRLINE_STRONG),
+        bg_fill: p.surface_3,
+        weak_bg_fill: p.surface_3,
+        bg_stroke: Stroke::new(1.0, p.hairline_strong),
         corner_radius: ctrl_cr,
-        fg_stroke: Stroke::new(1.4, TEXT_HI),
+        fg_stroke: Stroke::new(1.4, p.text_hi),
         expansion: 0.0,
     };
     visuals.widgets.active = WidgetVisuals {
-        bg_fill: ACCENT_TINT,
-        weak_bg_fill: ACCENT_TINT,
-        bg_stroke: Stroke::new(1.2, ACCENT_RING),
+        bg_fill: p.accent_tint,
+        weak_bg_fill: p.accent_tint,
+        bg_stroke: Stroke::new(1.2, p.accent_ring),
         corner_radius: ctrl_cr,
-        fg_stroke: Stroke::new(1.4, TEXT_HI),
+        fg_stroke: Stroke::new(1.4, p.text_hi),
         expansion: 0.0,
     };
     visuals.widgets.open = visuals.widgets.hovered;
@@ -313,67 +458,71 @@ pub fn apply_theme(ctx: &egui::Context) {
 // ============================================================================
 
 pub fn canvas_frame() -> egui::Frame {
-    egui::Frame::new().fill(CANVAS)
+    egui::Frame::new().fill(palette().canvas)
 }
 
 pub fn top_bar_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(BASE)
+        .fill(palette().base)
         .inner_margin(Margin::symmetric(12, 6))
 }
 
 pub fn filmstrip_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(BASE)
+        .fill(palette().base)
         .inner_margin(Margin::symmetric(10, 6))
 }
 
 pub fn drawer_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(SURFACE_1)
+        .fill(palette().surface_1)
         .inner_margin(Margin::same(16))
 }
 
 pub fn glass_frame(radius: u8) -> egui::Frame {
+    let p = palette();
     egui::Frame::new()
-        .fill(GLASS_FILL)
-        .stroke(Stroke::new(1.0, GLASS_EDGE))
+        .fill(p.glass_fill)
+        .stroke(Stroke::new(1.0, p.glass_edge))
         .corner_radius(CornerRadius::same(radius))
         .shadow(shadow_e3())
         .inner_margin(Margin::symmetric(12, 8))
 }
 
 pub fn popover_frame() -> egui::Frame {
+    let p = palette();
     egui::Frame::new()
-        .fill(SURFACE_2)
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+        .fill(p.popover_fill)
+        .stroke(Stroke::new(1.0, p.hairline_strong))
         .corner_radius(CornerRadius::same(R_POPOVER))
         .shadow(shadow_e2())
         .inner_margin(Margin::same(10))
 }
 
 pub fn modal_frame() -> egui::Frame {
+    let p = palette();
     egui::Frame::new()
-        .fill(SURFACE_1)
-        .stroke(Stroke::new(1.0, HAIRLINE_STRONG))
+        .fill(p.surface_1)
+        .stroke(Stroke::new(1.0, p.hairline_strong))
         .corner_radius(CornerRadius::same(R_MODAL))
         .shadow(shadow_e4())
         .inner_margin(Margin::same(0))
 }
 
 pub fn card_frame() -> egui::Frame {
+    let p = palette();
     egui::Frame::new()
-        .fill(SURFACE_2)
-        .stroke(Stroke::new(1.0, HAIRLINE))
+        .fill(p.card_fill)
+        .stroke(Stroke::new(1.0, p.hairline))
         .corner_radius(CornerRadius::same(R_CARD))
-        .inner_margin(Margin::same(12))
+        .inner_margin(Margin::same(16))
 }
 
 pub fn paint_bottom_hairline(painter: &Painter, rect: Rect, ppp: f32) {
     let y = snap_center(rect.bottom() - 0.5, ppp);
     painter.line_segment(
         [pos2(rect.left(), y), pos2(rect.right(), y)],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0, palette().hairline),
     );
 }
 
@@ -381,7 +530,7 @@ pub fn paint_top_hairline(painter: &Painter, rect: Rect, ppp: f32) {
     let y = snap_center(rect.top() + 0.5, ppp);
     painter.line_segment(
         [pos2(rect.left(), y), pos2(rect.right(), y)],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0, palette().hairline),
     );
 }
 
@@ -389,7 +538,7 @@ pub fn paint_left_hairline(painter: &Painter, rect: Rect, ppp: f32) {
     let x = snap_center(rect.left() + 0.5, ppp);
     painter.line_segment(
         [pos2(x, rect.top()), pos2(x, rect.bottom())],
-        Stroke::new(1.0, HAIRLINE),
+        Stroke::new(1.0, palette().hairline),
     );
 }
 
@@ -471,7 +620,8 @@ pub fn paint_vertical_scrim(painter: &Painter, rect: Rect, top_alpha: u8, bottom
 pub fn paint_shimmer(ui: &egui::Ui, rect: Rect, radius: u8) {
     let t = ui.input(|i| i.time);
     let wave = ((t * 2.8).sin() * 0.5 + 0.5) as f32;
-    let col = lerp_color(SURFACE_2, SURFACE_3, wave * 0.85);
+    let p = palette();
+    let col = lerp_color(p.surface_2, p.surface_3, wave * 0.85);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(radius), col);
     ui.ctx()
@@ -529,6 +679,9 @@ pub enum Icon {
     Save,
     Keyboard,
     Shield,
+    Sun,
+    Moon,
+    Grip,
 }
 
 fn arc_points(center: Pos2, radius: f32, a0: f32, a1: f32, steps: usize) -> Vec<Pos2> {
@@ -611,10 +764,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     match icon {
         Icon::Logo => {
             let outer = vec![p(12.0, 2.5), p(21.5, 12.0), p(12.0, 21.5), p(2.5, 12.0)];
-            painter.add(Shape::convex_polygon(outer, ACCENT, Stroke::NONE));
+            painter.add(Shape::convex_polygon(outer, palette().accent, Stroke::NONE));
             painter.add(Shape::convex_polygon(
                 vec![p(10.0, 8.5), p(16.0, 12.0), p(10.0, 15.5)],
-                TEXT_HI,
+                Color32::WHITE,
                 Stroke::NONE,
             ));
         }
@@ -978,6 +1131,42 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 p(4.5, 6.5),
             ];
             stroke_poly_cap(painter, &pts, w, color, true);
+        }
+        Icon::Sun => {
+            let c = p(12.0, 12.0);
+            painter.circle_stroke(c, 4.2 * s, Stroke::new(w, color));
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = a.sin_cos();
+                let r0 = 7.0 * s;
+                let r1 = 9.6 * s;
+                stroke_poly_cap(
+                    painter,
+                    &[
+                        pos2(c.x + r0 * cs, c.y + r0 * sn),
+                        pos2(c.x + r1 * cs, c.y + r1 * sn),
+                    ],
+                    w * 0.9,
+                    color,
+                    false,
+                );
+            }
+        }
+        Icon::Moon => {
+            let outer = arc_points(p(12.0, 12.0), 7.6 * s, -0.55, 4.05, 16);
+            let inner = arc_points(p(15.2, 9.0), 5.6 * s, 2.35, -0.75, 12);
+            let mut pts = Vec::with_capacity(outer.len() + inner.len());
+            pts.extend(outer);
+            pts.extend(inner);
+            stroke_poly_cap(painter, &pts, w, color, true);
+        }
+        Icon::Grip => {
+            let r = (1.35 * s).max(1.1);
+            for gx in [9.0, 15.0] {
+                for gy in [6.5, 12.0, 17.5] {
+                    painter.circle_filled(p(gx, gy), r, color);
+                }
+            }
         }
     }
 }

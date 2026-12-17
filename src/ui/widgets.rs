@@ -16,7 +16,15 @@ pub fn icon_button(
     tooltip: &str,
     active: bool,
 ) -> Response {
-    icon_button_colored(ui, icon, tooltip, active, theme::ACCENT, vec2(32.0, 32.0), 18.0)
+    icon_button_colored(
+        ui,
+        icon,
+        tooltip,
+        active,
+        theme::palette().accent,
+        vec2(32.0, 32.0),
+        18.0,
+    )
 }
 
 pub fn icon_button_colored(
@@ -28,6 +36,7 @@ pub fn icon_button_colored(
     size: Vec2,
     glyph_side: f32,
 ) -> Response {
+    let p = theme::palette();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -36,20 +45,20 @@ pub fn icon_button_colored(
         let bg = if active {
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
         } else if resp.is_pointer_button_down_on() {
-            theme::PRESSED
+            p.pressed
         } else if resp.hovered() {
-            theme::HOVER
+            p.hover
         } else {
             Color32::TRANSPARENT
         };
         let fg = if !ui.is_enabled() {
-            theme::TEXT_DISABLED
+            p.text_disabled
         } else if active {
             accent
         } else if resp.hovered() {
-            theme::TEXT_HI
+            p.text_hi
         } else {
-            theme::TEXT_MID
+            p.text_mid
         };
         let cr = if size.x >= 35.0 {
             CornerRadius::same(18)
@@ -71,10 +80,11 @@ pub fn icon_button_colored(
 
 /// Compact pill toggle / filter chip.
 pub fn pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
+    let p = theme::palette();
     let font = theme::font_medium(12.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, theme::TEXT_HI);
+        .layout_no_wrap(label.to_string(), font, p.text_hi);
     let size = vec2(galley.size().x + 20.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
@@ -82,18 +92,22 @@ pub fn pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
     }
     if ui.is_rect_visible(rect) {
         let bg = if active {
-            theme::ACCENT_TINT
+            p.accent_tint
         } else if resp.hovered() {
-            theme::HOVER
+            p.hover
         } else {
-            theme::SURFACE_2
+            p.surface_2
         };
         let stroke = if active {
-            Stroke::new(1.0, theme::ACCENT_RING)
+            Stroke::new(1.0, p.accent_ring)
         } else {
-            Stroke::new(1.0, theme::HAIRLINE)
+            Stroke::new(1.0, p.hairline)
         };
-        let fg = if active { theme::ACCENT_HOVER } else { theme::TEXT_MID };
+        let fg = if active {
+            if p.is_dark { p.accent_hover } else { p.accent }
+        } else {
+            p.text_mid
+        };
         ui.painter().rect(
             rect,
             CornerRadius::same(13),
@@ -113,9 +127,10 @@ pub fn pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
     resp
 }
 
-/// Animated 36×20 toggle switch replacing stock checkboxes in Settings.
+/// Animated 38×20 toggle switch replacing stock checkboxes in Settings.
 pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> Response {
-    let size = vec2(36.0, 20.0);
+    let p = theme::palette();
+    let size = vec2(38.0, 20.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -126,8 +141,8 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> Response {
     }
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
-        let bg = theme::lerp_color(theme::SURFACE_3, theme::ACCENT, t);
-        let border = theme::lerp_color(theme::HAIRLINE_STRONG, theme::ACCENT_HOVER, t);
+        let bg = theme::lerp_color(p.surface_3, p.accent, t);
+        let border = theme::lerp_color(p.hairline_strong, p.accent_hover, t);
         ui.painter().rect(
             rect,
             CornerRadius::same(10),
@@ -137,33 +152,39 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> Response {
         );
         let r = 7.0;
         let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
-        ui.painter()
-            .circle_filled(pos2(x, rect.center().y), r, theme::TEXT_HI);
+        let knob_c = pos2(x, rect.center().y);
+        ui.painter().circle(
+            knob_c,
+            r,
+            Color32::WHITE,
+            Stroke::new(1.0, Color32::from_black_alpha(36)),
+        );
     }
     resp
 }
 
-/// Animated horizontal segmented control pill (`28 px` tall).
+/// Animated horizontal segmented control pill (`30 px` tall).
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id_salt: &str,
     value: &mut T,
     items: &[(T, &str)],
 ) -> bool {
+    let p = theme::palette();
     let mut changed = false;
-    let h = 28.0;
+    let h = 30.0;
     let font = theme::font_medium(12.0);
     let galleys: Vec<_> = items
         .iter()
         .map(|(_, lbl)| {
             ui.painter()
-                .layout_no_wrap((*lbl).to_string(), font.clone(), theme::TEXT_HI)
+                .layout_no_wrap((*lbl).to_string(), font.clone(), p.text_hi)
         })
         .collect();
     let mut widths = Vec::with_capacity(items.len());
     let mut total_w = 6.0;
     for g in &galleys {
-        let w = (g.size().x + 20.0).max(52.0);
+        let w = (g.size().x + 22.0).max(58.0);
         widths.push(w);
         total_w += w;
     }
@@ -173,8 +194,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
         ui.painter().rect(
             outer,
             CornerRadius::same(9),
-            theme::SURFACE_1,
-            Stroke::new(1.0, theme::HAIRLINE),
+            p.surface_2,
+            Stroke::new(1.0, p.hairline),
             StrokeKind::Inside,
         );
 
@@ -203,8 +224,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
         ui.painter().rect(
             pill_rect,
             CornerRadius::same(6),
-            theme::SURFACE_3,
-            Stroke::new(1.0, theme::HAIRLINE_STRONG),
+            p.surface_1,
+            Stroke::new(1.0, p.hairline_strong),
             StrokeKind::Inside,
         );
 
@@ -222,9 +243,9 @@ pub fn segmented_control<T: Copy + PartialEq>(
                 changed = true;
             }
             let fg = if *value == *item_val || resp.hovered() {
-                theme::TEXT_HI
+                p.text_hi
             } else {
-                theme::TEXT_MID
+                p.text_mid
             };
             ui.painter().galley(
                 pos2(
@@ -241,18 +262,19 @@ pub fn segmented_control<T: Copy + PartialEq>(
 
 /// Keyboard keycap chip for shortcut hints and Settings.
 pub fn keycap(ui: &mut egui::Ui, text: &str) {
+    let p = theme::palette();
     let font = theme::font_mono(11.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font, theme::TEXT_HI);
-    let w = (galley.size().x + 12.0).max(24.0);
+        .layout_no_wrap(text.to_string(), font, p.text_hi);
+    let w = (galley.size().x + 14.0).max(26.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().rect(
             rect,
             CornerRadius::same(5),
-            theme::SURFACE_3,
-            Stroke::new(1.0, theme::HAIRLINE_STRONG),
+            p.surface_3,
+            Stroke::new(1.0, p.hairline_strong),
             StrokeKind::Inside,
         );
         ui.painter().galley(
@@ -261,7 +283,7 @@ pub fn keycap(ui: &mut egui::Ui, text: &str) {
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
-            theme::TEXT_HI,
+            p.text_hi,
         );
     }
 }
@@ -282,7 +304,7 @@ pub fn middle_ellipsis(s: &str, max_chars: usize) -> String {
 
 /// Paints a smooth violet -> cyan circular progress arc around `center`.
 pub fn paint_progress_ring(painter: &Painter, center: Pos2, radius: f32, frac: f32, stroke_w: f32) {
-    painter.circle_stroke(center, radius, Stroke::new(stroke_w, theme::HAIRLINE));
+    painter.circle_stroke(center, radius, Stroke::new(stroke_w, theme::palette().hairline));
     let frac = frac.clamp(0.02, 1.0);
     let steps = ((frac * 36.0).ceil() as usize).max(4);
     let a0 = -FRAC_PI_2;
@@ -303,9 +325,9 @@ pub fn paint_progress_ring(painter: &Painter, center: Pos2, radius: f32, frac: f
     }
 }
 
-/// Paints a horizontal AI gradient bar (violet `#A78BFA` -> cyan `#38BDF8`).
+/// Paints a horizontal gradient progress bar.
 pub fn paint_ai_gradient_bar(painter: &Painter, rect: Rect, frac: f32) {
-    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_white_alpha(24));
+    painter.rect_filled(rect, CornerRadius::ZERO, theme::palette().track_rail);
     let w = rect.width() * frac.clamp(0.0, 1.0);
     if w <= 1.0 {
         return;
@@ -323,60 +345,180 @@ pub fn paint_ai_gradient_bar(painter: &Painter, rect: Rect, frac: f32) {
 
 /// Clean card wrapper for Settings / Info sections.
 pub fn section_card(ui: &mut egui::Ui, heading: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette();
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         if !heading.is_empty() {
             ui.label(
                 RichText::new(heading)
-                    .font(theme::font_semibold(14.0))
-                    .color(theme::TEXT_HI),
+                    .font(theme::font_semibold(13.5))
+                    .color(p.text_hi),
             );
-            ui.add_space(6.0);
+            ui.add_space(10.0);
         }
         add_contents(ui);
     });
 }
 
-/// Standard >= 52 px setting row: title + caption help left, control right.
-pub fn setting_row(
+/// Crisp full-width hairline separator with balanced vertical padding.
+pub fn row_divider(ui: &mut egui::Ui) {
+    ui.add_space(10.0);
+    let avail = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(avail, 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)],
+        Stroke::new(1.0, theme::palette().hairline),
+    );
+    ui.add_space(10.0);
+}
+
+/// Responsive inline setting row: wrapped text left, compact control aligned right.
+pub fn setting_row_inline(
     ui: &mut egui::Ui,
     title: &str,
     caption: &str,
+    right_reserve_w: f32,
     right_ctrl: impl FnOnce(&mut egui::Ui),
 ) {
+    let p = theme::palette();
     ui.horizontal(|ui| {
         let total_w = ui.available_width();
-        let left_w = (total_w * 0.62).max(160.0);
-        ui.allocate_ui_with_layout(
-            vec2(left_w, 42.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.label(
+        let left_w = (total_w - right_reserve_w - 14.0).max(150.0);
+        ui.vertical(|ui| {
+            ui.set_width(left_w);
+            ui.add(
+                egui::Label::new(
                     RichText::new(title)
                         .font(theme::font_medium(13.0))
-                        .color(theme::TEXT_HI),
-                );
-                if !caption.is_empty() {
-                    ui.label(
+                        .color(p.text_hi),
+                )
+                .wrap(),
+            );
+            if !caption.is_empty() {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
                         RichText::new(caption)
                             .font(egui::FontId::proportional(11.5))
-                            .color(theme::TEXT_MID),
-                    );
-                }
-            },
-        );
+                            .color(p.text_mid),
+                    )
+                    .wrap(),
+                );
+            }
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right_ctrl);
     });
+}
+
+/// Stacked setting row: wrapped title + caption above, full-width control below.
+pub fn setting_row_stacked(
+    ui: &mut egui::Ui,
+    title: &str,
+    caption: &str,
+    ctrl: impl FnOnce(&mut egui::Ui),
+) {
+    let p = theme::palette();
+    ui.vertical(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .font(theme::font_medium(13.0))
+                    .color(p.text_hi),
+            )
+            .wrap(),
+        );
+        if !caption.is_empty() {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(caption)
+                        .font(egui::FontId::proportional(11.5))
+                        .color(p.text_mid),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(10.0);
+        ctrl(ui);
+    });
+}
+
+/// Custom rounded studio horizontal slider with crisp white thumb & monospace badge.
+pub fn studio_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    badge: &str,
+) -> bool {
+    let p = theme::palette();
+    let span = (max - min).max(1e-5);
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        let badge_w = if badge.is_empty() { 0.0 } else { 52.0 };
+        let track_w = (ui.available_width() - badge_w - if badge_w > 0.0 { 10.0 } else { 0.0 })
+            .max(100.0);
+        let (hit, resp) = ui.allocate_exact_size(vec2(track_w, 26.0), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let r_inner = hit.shrink2(vec2(7.0, 0.0));
+        if (resp.clicked() || resp.dragged()) && r_inner.width() > 2.0 {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((pos.x - r_inner.left()) / r_inner.width()).clamp(0.0, 1.0);
+                let new_v = min + frac * span;
+                if (new_v - *value).abs() > 1e-4 {
+                    *value = new_v;
+                    changed = true;
+                }
+            }
+        }
+
+        let active = resp.hovered() || resp.dragged();
+        let anim = ui
+            .ctx()
+            .animate_bool_with_time(ui.scope_id().with(id_salt), active, 0.10);
+        let rail_h = egui::lerp(5.0..=6.5, anim);
+        let rail_r = CornerRadius::same((rail_h * 0.5).ceil() as u8);
+        let rail_rect = Rect::from_center_size(r_inner.center(), vec2(r_inner.width(), rail_h));
+        ui.painter().rect_filled(rail_rect, rail_r, p.track_rail);
+
+        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let kx = rail_rect.left() + rail_rect.width() * frac;
+        if frac > 0.002 {
+            let fill_rect = Rect::from_min_max(rail_rect.min, pos2(kx, rail_rect.bottom()));
+            ui.painter().rect_filled(fill_rect, rail_r, p.accent);
+        }
+
+        let kr = egui::lerp(6.5..=8.0, anim);
+        let c = pos2(kx, rail_rect.center().y);
+        ui.painter().circle_filled(c, kr + 1.5, Color32::from_black_alpha(64));
+        ui.painter().circle(
+            c,
+            kr,
+            Color32::WHITE,
+            Stroke::new(1.0, Color32::from_black_alpha(40)),
+        );
+
+        if !badge.is_empty() {
+            mono_badge(ui, badge, p.surface_2, p.text_hi);
+        }
+    });
+
+    changed
 }
 
 /// Renders a mono badge chip.
 pub fn mono_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, theme::HAIRLINE))
+        .stroke(Stroke::new(1.0, theme::palette().hairline))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(7, 2))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(theme::font_mono(11.0)).color(fg));
+            ui.label(RichText::new(text).font(theme::font_mono(11.5)).color(fg));
         });
 }

@@ -36,10 +36,17 @@ use crate::video_player::VideoInfo;
 const STORYBOARD_LONG_SIDE: u32 = 160;
 const FRESH_LRU_MAX: usize = 24;
 const EXACT_LRU_MAX: usize = 16;
+const FINE_LRU_MAX: usize = 32;
 const TIER2_DWELL_MS_MF: u64 = 35;
 const TIER2_DWELL_MS_FFMPEG: u64 = 100;
 const TIER0_MAX_WORKERS: usize = 4;
 const MF_IDLE_DROP_SECS: u64 = 12;
+
+/// Maps timestamp `t` (seconds) to a 60 Hz (`~16.67 ms`) fine-scrub bucket index.
+#[inline]
+pub fn fine_bucket_of(t: f64) -> i64 {
+    (t.max(0.0) * 60.0).round() as i64
+}
 
 /// Which cache tier supplied a preview frame (higher = fresher/more accurate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -492,6 +499,7 @@ struct FreshJob {
     bucket: i64,
     t: f64,
     exact: bool,
+    is_fine: bool,
     path: PathBuf,
     info: VideoInfo,
     long_side: u32,
@@ -529,6 +537,14 @@ enum ScrubEvent {
         texture: TextureHandle,
         size: [u32; 2],
         hdr_fallback: bool,
+    },
+    Fine {
+        gen: u64,
+        bucket: i64,
+        pts: f64,
+        texture: TextureHandle,
+        size: [u32; 2],
+        elapsed_ms: f32,
     },
 }
 
@@ -643,10 +659,12 @@ pub struct ScrubPreviewManager {
     storyboard_total: usize,
     fresh_lru: HashMap<i64, CachedTex>,
     exact_lru: HashMap<i64, CachedTex>,
+    fine_lru: HashMap<i64, CachedTex>,
     use_stamp: u64,
 
     dwell_anchor: Option<(i64, f64, Instant)>,
     last_tier2_req: Option<(i64, f64)>,
+    last_fine_req: Option<(u64, i64)>,
 
     stats: ScrubStats,
     fresh_latencies: VecDeque<f32>,
@@ -686,9 +704,11 @@ impl ScrubPreviewManager {
             storyboard_total: 0,
             fresh_lru: HashMap::new(),
             exact_lru: HashMap::new(),
+            fine_lru: HashMap::new(),
             use_stamp: 0,
             dwell_anchor: None,
             last_tier2_req: None,
+            last_fine_req: None,
             stats: ScrubStats {
                 engine: "—",
                 ..ScrubStats::default()
@@ -926,8 +946,10 @@ impl ScrubPreviewManager {
         self.storyboard_total = 0;
         self.fresh_lru.clear();
         self.exact_lru.clear();
+        self.fine_lru.clear();
         self.dwell_anchor = None;
         self.last_tier2_req = None;
+        self.last_fine_req = None;
         self.stats = ScrubStats {
             engine: "—",
             ..ScrubStats::default()
@@ -1039,6 +1061,27 @@ impl ScrubPreviewManager {
                     }
                     self.stats.exact_cached = self.exact_lru.len();
                 }
+                ScrubEvent::Fine {
+                    gen,
+                    bucket,
+                    pts,
+                    texture,
+                    size,
+                    elapsed_ms,
+                } if gen == active_gen => {
+                    self.use_stamp += 1;
+                    self.fine_lru.insert(
+                        bucket,
+                        CachedTex {
+                            texture,
+                            pts,
+                            size,
+                            last_used: self.use_stamp,
+                        },
+                    );
+                    self.evict_fine();
+                    self.record_fresh_latency(elapsed_ms);
+                }
                 _ => {}
             }
         }
@@ -1139,6 +1182,21 @@ impl ScrubPreviewManager {
         }
     }
 
+    fn evict_fine(&mut self) {
+        while self.fine_lru.len() > FINE_LRU_MAX {
+            if let Some(oldest) = self
+                .fine_lru
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            {
+                self.fine_lru.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Looks up the best available preview tier for timestamp `t` and queues Tier 1
     /// (and Tier 2 after dwelling 35 ms MF / 100 ms FFmpeg).
     pub fn request(
@@ -1196,6 +1254,7 @@ impl ScrubPreviewManager {
                         bucket,
                         t: clamped_t,
                         exact: true,
+                        is_fine: false,
                         path: path.clone(),
                         info: info.clone(),
                         long_side,
@@ -1232,6 +1291,7 @@ impl ScrubPreviewManager {
                     bucket,
                     t: qt,
                     exact: false,
+                    is_fine: false,
                     path,
                     info,
                     long_side,
@@ -1249,6 +1309,7 @@ impl ScrubPreviewManager {
                         bucket,
                         t: qt,
                         exact: false,
+                        is_fine: false,
                         path,
                         info,
                         long_side,
@@ -1307,9 +1368,27 @@ impl ScrubPreviewManager {
         }
 
         let target_ms = (clamped_t * 1000.0).round() as u32;
+        if let Some((pts_ms, tex)) = self
+            .nearest_storyboard(target_ms)
+            .map(|(pm, tex)| (pm, tex.clone()))
+        {
+            self.stats.tier0_hits += 1;
+            let sz = tex.resolution();
+            return Some(PreviewFrame {
+                texture: tex,
+                tier: PreviewTier::Storyboard,
+                pts: pts_ms as f64 / 1000.0,
+                size: [sz[0] as u32, sz[1] as u32],
+            });
+        }
+
+        None
+    }
+
+    fn nearest_storyboard(&self, target_ms: u32) -> Option<(u32, &TextureHandle)> {
         let floor = self.storyboard.range(..=target_ms).next_back();
         let ceil = self.storyboard.range(target_ms..).next();
-        let nearest = match (floor, ceil) {
+        match (floor, ceil) {
             (Some((&pm1, t1)), Some((&pm2, t2))) => {
                 if target_ms.saturating_sub(pm1) <= pm2.saturating_sub(target_ms) {
                     Some((pm1, t1))
@@ -1319,12 +1398,124 @@ impl ScrubPreviewManager {
             }
             (Some((&pm, t)), None) | (None, Some((&pm, t))) => Some((pm, t)),
             (None, None) => None,
-        };
-        if let Some((pts_ms, tex)) = nearest {
+        }
+    }
+
+    /// Precision millisecond-by-millisecond scrub request for slow hold-and-drag across
+    /// the video canvas or seek bar (60 Hz / `~16.7 ms` bucket granularity).
+    pub fn request_fine_scrub(&mut self, t: f64, long_side_px: u32) -> Option<PreviewFrame> {
+        let path = self.current_path.as_ref()?.clone();
+        let info = self.current_info.as_ref()?.clone();
+        let dur = info.duration;
+        if dur <= 0.0 {
+            return None;
+        }
+        let gen = self.generation.load(Ordering::Relaxed);
+        let active_mf =
+            self.using_mf && self.mf_failed_gen.load(Ordering::Relaxed) != gen;
+        let clamped_t = t.clamp(0.0, (dur - 0.015).max(0.0));
+        let fb = fine_bucket_of(clamped_t);
+        let long_side = long_side_px.clamp(220, 960);
+
+        let already_cached = self
+            .fine_lru
+            .get(&fb)
+            .is_some_and(|e| (e.pts - clamped_t).abs() <= 0.022);
+        if !already_cached && self.last_fine_req != Some((gen, fb)) {
+            self.last_fine_req = Some((gen, fb));
+            let job = FreshJob {
+                gen,
+                bucket: fb,
+                t: clamped_t,
+                exact: active_mf,
+                is_fine: true,
+                path,
+                info,
+                long_side,
+            };
+            if active_mf {
+                self.mf_slot.post(job);
+            } else if ffmpeg::available() {
+                self.ensure_ffmpeg_workers_started();
+                self.tier1_slot.post(job);
+            }
+        }
+
+        self.use_stamp += 1;
+        if let Some(e) = self.fine_lru.get_mut(&fb) {
+            e.last_used = self.use_stamp;
+            self.stats.tier2_hits += 1;
+            return Some(PreviewFrame {
+                texture: e.texture.clone(),
+                tier: PreviewTier::Exact,
+                pts: e.pts,
+                size: e.size,
+            });
+        }
+
+        if let Some((best_k, best_err)) = self
+            .fine_lru
+            .iter()
+            .filter(|(&k, _)| (k - fb).abs() <= 10)
+            .map(|(&k, e)| (k, (e.pts - clamped_t).abs()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            if let Some(e) = self.fine_lru.get_mut(&best_k) {
+                e.last_used = self.use_stamp;
+                let tier = if best_err <= 0.035 {
+                    self.stats.tier2_hits += 1;
+                    PreviewTier::Exact
+                } else {
+                    self.stats.tier1_hits += 1;
+                    PreviewTier::Fresh
+                };
+                return Some(PreviewFrame {
+                    texture: e.texture.clone(),
+                    tier,
+                    pts: e.pts,
+                    size: e.size,
+                });
+            }
+        }
+
+        if let Some((_, e)) = self
+            .exact_lru
+            .iter()
+            .min_by(|a, b| (a.1.pts - clamped_t).abs().total_cmp(&(b.1.pts - clamped_t).abs()))
+        {
+            if (e.pts - clamped_t).abs() <= 0.25 {
+                return Some(PreviewFrame {
+                    texture: e.texture.clone(),
+                    tier: PreviewTier::Exact,
+                    pts: e.pts,
+                    size: e.size,
+                });
+            }
+        }
+        if let Some((_, e)) = self
+            .fresh_lru
+            .iter()
+            .min_by(|a, b| (a.1.pts - clamped_t).abs().total_cmp(&(b.1.pts - clamped_t).abs()))
+        {
+            if (e.pts - clamped_t).abs() <= 0.50 {
+                return Some(PreviewFrame {
+                    texture: e.texture.clone(),
+                    tier: PreviewTier::Fresh,
+                    pts: e.pts,
+                    size: e.size,
+                });
+            }
+        }
+
+        let target_ms = (clamped_t * 1000.0).round() as u32;
+        if let Some((pts_ms, tex)) = self
+            .nearest_storyboard(target_ms)
+            .map(|(pm, tex)| (pm, tex.clone()))
+        {
             self.stats.tier0_hits += 1;
             let sz = tex.resolution();
             return Some(PreviewFrame {
-                texture: tex.clone(),
+                texture: tex,
                 tier: PreviewTier::Storyboard,
                 pts: pts_ms as f64 / 1000.0,
                 size: [sz[0] as u32, sz[1] as u32],
@@ -1337,6 +1528,8 @@ impl ScrubPreviewManager {
     pub fn end_hover(&mut self) {
         self.dwell_anchor = None;
         self.last_tier2_req = None;
+        self.last_fine_req = None;
+        self.fine_lru.clear();
         self.tier2_slot.clear();
         self.kill_tier2();
     }
@@ -1454,13 +1647,28 @@ fn mf_hover_worker_loop(
                     [frame.width as usize, frame.height as usize],
                     &frame.rgb,
                 );
-                let tag = if job.exact { "t2" } else { "t1" };
+                let tag = if job.is_fine {
+                    "fine"
+                } else if job.exact {
+                    "t2"
+                } else {
+                    "t1"
+                };
                 let tex = ctx.load_texture(
                     format!("scrub-mf-{tag}-{}-{}", job.gen, job.bucket),
                     ci,
                     TextureOptions::LINEAR,
                 );
-                if job.exact {
+                if job.is_fine {
+                    let _ = tx.send(ScrubEvent::Fine {
+                        gen: job.gen,
+                        bucket: job.bucket,
+                        pts: frame.pts,
+                        texture: tex,
+                        size: [frame.width, frame.height],
+                        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    });
+                } else if job.exact {
                     let _ = tx.send(ScrubEvent::Tier2 {
                         gen: job.gen,
                         bucket: job.bucket,
@@ -1926,7 +2134,7 @@ fn tier1_worker_loop(
 ) {
     while let Some(job) = slot.take_blocking() {
         let key = (job.gen, job.bucket);
-        {
+        if !job.is_fine {
             let mut g = in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if generation.load(Ordering::Relaxed) != job.gen || !g.insert(key) {
                 continue;
@@ -1942,14 +2150,14 @@ fn tier1_worker_loop(
             Duration::from_millis(1500)
         };
 
-        let run_one = |seek_t: f64, skip_nokey: bool, zscale: bool| {
+        let run_one = |seek_t: f64, skip_nokey: bool, exact_seek: bool, zscale: bool| {
             let cmd = build_preview_ffmpeg_cmd(
                 &job.path,
                 seek_t,
                 w,
                 h,
                 &job.info,
-                false,
+                exact_seek,
                 skip_nokey,
                 ProcessPriority::Normal,
                 zscale,
@@ -1967,45 +2175,71 @@ fn tier1_worker_loop(
 
         let mut hdr_fb = false;
         let mut actual_t = job.t;
-        let res = match run_one(job.t, true, job.info.is_hdr) {
-            Ok(rgb) => Ok(rgb),
-            Err(_) if !cancel_check() && job.t > 1.2 => {
-                actual_t = (job.t - 1.0).max(0.0);
-                run_one(actual_t, true, job.info.is_hdr)
-            }
-            Err(_) if !cancel_check() => run_one(job.t, false, job.info.is_hdr).or_else(|e| {
+        let res = if job.is_fine {
+            run_one(job.t, false, true, job.info.is_hdr).or_else(|e| {
                 if job.info.is_hdr && !cancel_check() {
                     hdr_fb = true;
-                    run_one(job.t, false, false).map_err(|_| e)
+                    run_one(job.t, false, true, false).map_err(|_| e)
                 } else {
                     Err(e)
                 }
-            }),
-            Err(e) => Err(e),
+            })
+        } else {
+            match run_one(job.t, true, false, job.info.is_hdr) {
+                Ok(rgb) => Ok(rgb),
+                Err(_) if !cancel_check() && job.t > 1.2 => {
+                    actual_t = (job.t - 1.0).max(0.0);
+                    run_one(actual_t, true, false, job.info.is_hdr)
+                }
+                Err(_) if !cancel_check() => run_one(job.t, false, false, job.info.is_hdr)
+                    .or_else(|e| {
+                        if job.info.is_hdr && !cancel_check() {
+                            hdr_fb = true;
+                            run_one(job.t, false, false, false).map_err(|_| e)
+                        } else {
+                            Err(e)
+                        }
+                    }),
+                Err(e) => Err(e),
+            }
         };
 
-        in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        if !job.is_fine {
+            in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
 
         if let Ok(rgb) = res {
             if !cancel_check() {
                 let ci = ColorImage::from_rgb([w as usize, h as usize], &rgb);
+                let tag = if job.is_fine { "fine" } else { "t1" };
                 let tex = ctx.load_texture(
-                    format!("scrub-t1-{}-{}", job.gen, job.bucket),
+                    format!("scrub-{tag}-{}-{}", job.gen, job.bucket),
                     ci,
                     TextureOptions::LINEAR,
                 );
-                let _ = tx.send(ScrubEvent::Tier1 {
-                    gen: job.gen,
-                    bucket: job.bucket,
-                    pts: actual_t,
-                    texture: tex,
-                    size: [w, h],
-                    elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                    hdr_fallback: hdr_fb,
-                });
+                if job.is_fine {
+                    let _ = tx.send(ScrubEvent::Fine {
+                        gen: job.gen,
+                        bucket: job.bucket,
+                        pts: actual_t,
+                        texture: tex,
+                        size: [w, h],
+                        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    });
+                } else {
+                    let _ = tx.send(ScrubEvent::Tier1 {
+                        gen: job.gen,
+                        bucket: job.bucket,
+                        pts: actual_t,
+                        texture: tex,
+                        size: [w, h],
+                        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                        hdr_fallback: hdr_fb,
+                    });
+                }
                 ctx.request_repaint();
             }
         }
@@ -2135,5 +2369,26 @@ mod tests {
 
         assert_eq!(preview_dims(3840, 2160, 160), [160, 90]);
         assert_eq!(preview_dims(1080, 1920, 200), [112, 200]);
+    }
+
+    #[test]
+    fn fine_bucket_resolves_millisecond_steps_and_clears_on_end() {
+        assert_eq!(fine_bucket_of(0.0), 0);
+        assert_ne!(fine_bucket_of(1.000), fine_bucket_of(1.020));
+        let ctx = egui::Context::default();
+        let mut mgr = ScrubPreviewManager::new(&ctx);
+        let tex = ctx.load_texture("t", ColorImage::example(), TextureOptions::LINEAR);
+        mgr.fine_lru.insert(
+            fine_bucket_of(1.25),
+            CachedTex {
+                texture: tex,
+                pts: 1.25,
+                size: [64, 64],
+                last_used: 1,
+            },
+        );
+        mgr.end_hover();
+        assert!(mgr.fine_lru.is_empty());
+        assert_eq!(mgr.last_fine_req, None);
     }
 }

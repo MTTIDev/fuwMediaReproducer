@@ -49,6 +49,7 @@ pub struct TopBarActions {
     pub sort_changed: bool,
     pub commit_jump: bool,
     pub toggle_fullscreen: bool,
+    pub toggle_theme: bool,
     pub request_delete: bool,
     pub open_settings: bool,
     pub open_shortcuts: bool,
@@ -56,6 +57,7 @@ pub struct TopBarActions {
 }
 
 fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarActions {
+    let p = theme::palette();
     let mut act = TopBarActions::default();
     let t = state.t;
     let lang = state.lang;
@@ -65,7 +67,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
     let center_rect = Rect::from_center_size(pos2(row.center().x, row.center().y), vec2(center_w, 30.0));
 
     // Right tools region width (reserve enough so centered switcher never overlaps).
-    let right_w = if *state.search_open { 370.0 } else { 216.0 };
+    let right_w = if *state.search_open { 406.0 } else { 252.0 };
     let right_min_x = (row.right() - right_w).max(center_rect.right() + 10.0);
     let left_max_x = (center_rect.left() - 10.0).max(row.left() + 80.0);
 
@@ -76,7 +78,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let (logo_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            theme::paint_icon(ui.painter(), logo_r, Icon::Logo, theme::ACCENT);
+            theme::paint_icon(ui.painter(), logo_r, Icon::Logo, p.accent);
 
             if state.total_items > 0 {
                 let counter_txt = format!(
@@ -109,7 +111,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                     ui.label(
                         RichText::new(format!("/ {}", state.total_items))
                             .font(theme::font_mono(11.5))
-                            .color(theme::TEXT_LO),
+                            .color(p.text_lo),
                     );
                 } else {
                     let c_resp = ui
@@ -117,10 +119,10 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                             egui::Button::new(
                                 RichText::new(&counter_txt)
                                     .font(theme::font_mono(11.5))
-                                    .color(theme::TEXT_MID),
+                                    .color(p.text_mid),
                             )
-                            .fill(theme::SURFACE_2)
-                            .stroke(Stroke::new(1.0, theme::HAIRLINE))
+                            .fill(p.surface_2)
+                            .stroke(Stroke::new(1.0, p.hairline))
                             .corner_radius(CornerRadius::same(6)),
                         )
                         .on_hover_text("Ctrl+G");
@@ -141,21 +143,21 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                 ui.label(
                     RichText::new(middle_ellipsis(dir, dir_max))
                         .font(theme::font_medium(12.5))
-                        .color(theme::TEXT_MID),
+                        .color(p.text_mid),
                 );
                 if let Some(file) = &state.file_name {
-                    ui.label(RichText::new("›").color(theme::TEXT_LO));
+                    ui.label(RichText::new("›").color(p.text_lo));
                     ui.label(
                         RichText::new(middle_ellipsis(file, file_max))
                             .font(theme::font_semibold(12.5))
-                            .color(theme::TEXT_HI),
+                            .color(p.text_hi),
                     );
                 }
             } else {
                 ui.label(
                     RichText::new(t.app_name)
                         .font(theme::font_semibold(13.0))
-                        .color(theme::TEXT_HI),
+                        .color(p.text_hi),
                 );
             }
         });
@@ -195,14 +197,14 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                         if enabled && resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(r, CornerRadius::same(6), theme::HOVER);
+                            ui.painter().rect_filled(r, CornerRadius::same(6), p.hover);
                         }
                         let fg = if !enabled {
-                            theme::TEXT_DISABLED
+                            p.text_disabled
                         } else if resp.hovered() {
-                            theme::TEXT_HI
+                            p.text_hi
                         } else {
-                            theme::TEXT_MID
+                            p.text_mid
                         };
                         let ir = Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(15.0, 15.0));
                         theme::paint_icon(ui.painter(), ir, icon, fg);
@@ -219,7 +221,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                                 egui::Align2::RIGHT_CENTER,
                                 shortcut,
                                 theme::font_mono(10.5),
-                                theme::TEXT_LO,
+                                p.text_lo,
                             );
                         }
                         enabled && resp.clicked()
@@ -246,6 +248,12 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                         act.open_settings = true;
                     }
                 });
+
+            // Quick Dark/Light theme toggle
+            let theme_icon = if p.is_dark { Icon::Sun } else { Icon::Moon };
+            if icon_button(ui, theme_icon, t.theme_toggle_tip, false).clicked() {
+                act.toggle_theme = true;
+            }
 
             // Fullscreen
             let fs_icon = if state.fullscreen {
@@ -280,7 +288,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                     ui.label(
                         RichText::new(t.filter_tip)
                             .font(theme::font_semibold(12.5))
-                            .color(theme::TEXT_HI),
+                            .color(p.text_hi),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -295,7 +303,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t.sort_label).color(theme::TEXT_MID));
+                        ui.label(RichText::new(t.sort_label).color(p.text_mid));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let dir_lbl = if *state.sort_asc { t.sort_asc } else { t.sort_desc };
                             if pill_chip(ui, dir_lbl, false).clicked() {
@@ -314,7 +322,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                     });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t.subfolders_chk).color(theme::TEXT_HI))
+                        ui.label(RichText::new(t.subfolders_chk).color(p.text_hi))
                             .on_hover_text(t.subfolders_tip);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if toggle_switch(ui, state.recursive).changed() {
@@ -324,7 +332,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t.slideshow_label).color(theme::TEXT_HI));
+                        ui.label(RichText::new(t.slideshow_label).color(p.text_hi));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if toggle_switch(ui, state.slideshow).changed() {
                                 act.slideshow_toggled = true;
@@ -335,7 +343,7 @@ fn draw_row_contents(ui: &mut egui::Ui, state: &mut TopBarState<'_>) -> TopBarAc
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(t.slideshow_interval_label).color(theme::TEXT_MID),
+                                RichText::new(t.slideshow_interval_label).color(p.text_mid),
                             );
                             for secs in SLIDESHOW_INTERVALS {
                                 if pill_chip(ui, &format!("{secs}s"), *state.slideshow_secs == secs)
@@ -423,8 +431,17 @@ pub fn render_fullscreen_top_overlay(
         .show(ctx, |ui| {
             ui.set_width(screen.width());
             ui.multiply_opacity(alpha);
-            let scrim_rect = Rect::from_min_size(screen.min, vec2(screen.width(), 64.0));
-            theme::paint_vertical_scrim(ui.painter(), scrim_rect, 185, 0);
+            let p = theme::palette();
+            let scrim_rect = Rect::from_min_size(screen.min, vec2(screen.width(), 56.0));
+            if p.is_dark {
+                theme::paint_vertical_scrim(ui.painter(), scrim_rect, 195, 0);
+            } else {
+                ui.painter().rect_filled(
+                    scrim_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(p.base_rgb[0], p.base_rgb[1], p.base_rgb[2], 220),
+                );
+            }
             egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
                 .inner_margin(egui::Margin::symmetric(12, 6))
