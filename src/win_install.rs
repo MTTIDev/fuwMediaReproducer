@@ -143,7 +143,10 @@ mod win_reg {
         RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
         REG_DWORD, REG_NONE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
-    use windows_sys::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST,
+        SHCNF_PATHW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     fn wide_z(s: &str) -> Vec<u16> {
@@ -341,6 +344,8 @@ mod win_reg {
             return false;
         }
         let lnk_path = sm_dir.join("fuwMediaReproducer.lnk");
+        let _ = std::fs::remove_file(&lnk_path);
+        let lnk_w = wide_z(&lnk_path.to_string_lossy());
 
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -353,7 +358,6 @@ mod win_reg {
                 let exe_w = wide_z(&install_exe.to_string_lossy());
                 let dir_w = wide_z(&install_dir.to_string_lossy());
                 let desc_w = wide_z("fuwMediaReproducer — Private image & video viewer");
-                let lnk_w = wide_z(&lnk_path.to_string_lossy());
 
                 link.SetPath(PCWSTR(exe_w.as_ptr()))?;
                 link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()))?;
@@ -367,7 +371,17 @@ mod win_reg {
             if did_init {
                 CoUninitialize();
             }
-            res.is_ok()
+            if res.is_ok() {
+                SHChangeNotify(
+                    SHCNE_UPDATEITEM as i32,
+                    SHCNF_PATHW,
+                    lnk_w.as_ptr().cast(),
+                    core::ptr::null(),
+                );
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -416,7 +430,7 @@ mod win_reg {
         let install_exe_str = install_exe.to_string_lossy().to_string();
         let install_dir_str = dir.to_string_lossy().to_string();
         let open_cmd = format!("\"{install_exe_str}\" \"%1\"");
-        let icon_val = format!("\"{install_exe_str}\",0");
+        let icon_val = format!("{install_exe_str},0");
 
         // 1. Image & Video ProgIDs
         set_reg_str(r"Software\Classes\fuwMediaReproducer.Image", "", "Image (fuwMediaReproducer)")?;
@@ -442,6 +456,11 @@ mod win_reg {
             r"Software\Classes\Applications\fuwMediaReproducer.exe",
             "FriendlyAppName",
             "fuwMediaReproducer",
+        )?;
+        set_reg_str(
+            r"Software\Classes\Applications\fuwMediaReproducer.exe\DefaultIcon",
+            "",
+            &icon_val,
         )?;
         set_reg_str(
             r"Software\Classes\Applications\fuwMediaReproducer.exe\shell\open\command",

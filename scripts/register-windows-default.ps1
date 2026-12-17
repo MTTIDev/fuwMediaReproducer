@@ -77,7 +77,7 @@ $videoExts = @(
 )
 
 $openCmd = "`"$installExe`" `"%1`""
-$iconVal = "`"$installExe`",0"
+$iconVal = "$installExe,0"
 $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 
 function Set-RegString([string]$SubKey, [string]$Name, [string]$Value) {
@@ -111,6 +111,7 @@ Set-RegString "Software\Classes\fuwMediaReproducer.Video\shell\open\command" "" 
 
 # 2. Applications\fuwMediaReproducer.exe + SupportedTypes
 Set-RegString "Software\Classes\Applications\fuwMediaReproducer.exe" "FriendlyAppName" "fuwMediaReproducer"
+Set-RegString "Software\Classes\Applications\fuwMediaReproducer.exe\DefaultIcon" "" $iconVal
 Set-RegString "Software\Classes\Applications\fuwMediaReproducer.exe\shell\open\command" "" $openCmd
 foreach ($ext in ($imageExts + $videoExts)) {
     Set-RegString "Software\Classes\Applications\fuwMediaReproducer.exe\SupportedTypes" $ext ""
@@ -188,18 +189,21 @@ if ($null -ne ($k = $hkcu.OpenSubKey("Software\Classes\Applications\lumenview.ex
 $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
 $shortcutPath = Join-Path $startMenuDir "fuwMediaReproducer.lnk"
+if (Test-Path -LiteralPath $shortcutPath) {
+    Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
+}
 $wsh = New-Object -ComObject WScript.Shell
 $shortcut = $wsh.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $installExe
 $shortcut.WorkingDirectory = $installDir
-$shortcut.IconLocation = $iconVal
+$shortcut.IconLocation = "$installExe,0"
 $shortcut.Description = "fuwMediaReproducer — Private image & video viewer"
 $shortcut.Save()
 
 $uninstallKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer"
 $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScriptDst`""
 Set-RegString $uninstallKey "DisplayName" "fuwMediaReproducer"
-Set-RegString $uninstallKey "DisplayVersion" "1.0.1"
+Set-RegString $uninstallKey "DisplayVersion" "1.0.0"
 Set-RegString $uninstallKey "Publisher" "Mario Onetti"
 Set-RegString $uninstallKey "DisplayIcon" $installExe
 Set-RegString $uninstallKey "InstallLocation" $installDir
@@ -216,6 +220,12 @@ public static class FuwShellNotify {
     public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 }
 "@
+$shortcutPtr = [System.Runtime.InteropServices.Marshal]::StringToHGlobalUni($shortcutPath)
+try {
+    [FuwShellNotify]::SHChangeNotify(0x00002000, 0x0005, $shortcutPtr, [IntPtr]::Zero)
+} finally {
+    [System.Runtime.InteropServices.Marshal]::FreeHGlobal($shortcutPtr)
+}
 [FuwShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
 
 Write-Host "fuwMediaReproducer installed at: $installExe"

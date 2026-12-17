@@ -237,6 +237,7 @@ pub fn init_titlebar(
                 MAIN_HWND.store(h.hwnd.get(), std::sync::atomic::Ordering::Relaxed);
             }
         }
+        apply_window_icon();
         apply_window_theme(dark, caption_rgb, text_rgb);
     }
     #[cfg(not(windows))]
@@ -292,6 +293,56 @@ pub fn apply_window_theme(dark: bool, caption_rgb: [u8; 3], text_rgb: [u8; 3]) {
     }
 }
 
+/// Applies `ICON_BIG`, `ICON_SMALL`, `GCLP_HICON`, and `GCLP_HICONSM` from embedded PE resource ID `1`.
+pub fn apply_window_icon() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, LoadImageW, SendMessageW, SetClassLongPtrW, GCLP_HICON,
+            GCLP_HICONSM, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, SM_CXICON,
+            SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+        };
+
+        let raw = MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        let hwnd = raw as *mut core::ffi::c_void;
+        // MAKEINTRESOURCEW(1): matches `1 ICON "fuwMediaReproducer.ico"` in assets/icon/app.rc.
+        let res_id = core::ptr::without_provenance::<u16>(1);
+        unsafe {
+            let hmod = GetModuleHandleW(core::ptr::null());
+            let load = |cx_metric, cy_metric| {
+                let cx = GetSystemMetrics(cx_metric);
+                let cy = GetSystemMetrics(cy_metric);
+                let h = if cx > 0 && cy > 0 {
+                    LoadImageW(hmod, res_id, IMAGE_ICON, cx, cy, LR_SHARED)
+                } else {
+                    core::ptr::null_mut()
+                };
+                if h.is_null() {
+                    LoadImageW(hmod, res_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED)
+                } else {
+                    h
+                }
+            };
+
+            let hicon_big = load(SM_CXICON, SM_CYICON);
+            if !hicon_big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hicon_big as isize);
+                SetClassLongPtrW(hwnd, GCLP_HICON, hicon_big as isize);
+            }
+
+            let hicon_small = load(SM_CXSMICON, SM_CYSMICON);
+            if !hicon_small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, hicon_small as isize);
+                SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon_small as isize);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +365,43 @@ mod tests {
         {
             let (ws, priv_mb) = process_memory_mb().expect("memory info available on Windows");
             assert!(ws > 0.1 && priv_mb > 0.1, "ws={ws}, priv={priv_mb}");
+        }
+    }
+
+    #[test]
+    fn embedded_ico_has_standard_windows_frames() {
+        let bytes: &[u8] = include_bytes!("../assets/icon/fuwMediaReproducer.ico");
+        assert!(bytes.len() > 22);
+        assert_eq!(&bytes[0..4], &[0, 0, 1, 0], "ICONDIR header mismatch");
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+        assert_eq!(count, 7, "expected 7 ICO frames");
+        let expected_sizes = [16u16, 24, 32, 48, 64, 128, 256];
+        for (i, &expected) in expected_sizes.iter().enumerate() {
+            let off = 6 + i * 16;
+            let w = if bytes[off] == 0 {
+                256
+            } else {
+                bytes[off] as u16
+            };
+            let h = if bytes[off + 1] == 0 {
+                256
+            } else {
+                bytes[off + 1] as u16
+            };
+            let planes = u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
+            let bpp = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+            let sz = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+            let img_off =
+                u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap()) as usize;
+            assert_eq!((w, h), (expected, expected));
+            assert_eq!(planes, 1, "frame {expected} planes");
+            assert_eq!(bpp, 32, "frame {expected} bpp");
+            assert!(img_off + sz <= bytes.len());
+            if expected < 256 {
+                assert_eq!(&bytes[img_off..img_off + 4], &[0x28, 0x00, 0x00, 0x00]);
+            } else {
+                assert_eq!(&bytes[img_off..img_off + 4], &[0x89, b'P', b'N', b'G']);
+            }
         }
     }
 }
