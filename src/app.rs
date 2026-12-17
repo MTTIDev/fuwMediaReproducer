@@ -8,45 +8,49 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{
     self, pos2, vec2, Color32, CornerRadius, CursorIcon, Id, Key, Order, PointerButton, Popup,
-    Pos2, Rect, Sense, Stroke, StrokeKind, TextureOptions, Vec2,
+    Rect, Sense, Stroke, StrokeKind, TextureOptions, Vec2,
 };
 use image::RgbaImage;
 
-use crate::ai_upscaler::{
-    self, compute_crop_rect, rect_covers, AiUpscaler, DownloadStatus,
-};
 use crate::exif_info::{self, ExifField};
 use crate::ffmpeg;
 use crate::gl_renderer::{FilterMode, MediaGlRenderer};
 use crate::i18n::{self, Language};
-use crate::image_loader::{to_color_image, ImageLoader};
+use crate::image_loader::{decode_file, to_color_image, DecodedImage, ImageLoader};
 use crate::media::{
     filter_indices, sort_items, spawn_scan, Filter, MediaItem, MediaKind, ScanResult, SortKey,
     IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
-use crate::reconstruct::{
-    self, ReconstructEngine, ReconstructPlan,
-};
 use crate::scrub_preview::{PreviewFrame, ScrubPreviewManager};
-use crate::settings::{AiModelId, AppSettings, UpscaleMode, VideoEnhanceMode};
+use crate::settings::{AppSettings, VideoEnhanceMode};
 use crate::theme::{self, Icon};
 use crate::thumbnails::ThumbnailManager;
 use crate::ui::empty_state;
 use crate::ui::filmstrip::{self, FILMSTRIP_H};
 use crate::ui::gallery;
-use crate::ui::hud::{self, CompareOverlayActions, HudActions, HudState};
+use crate::ui::hud::{self, HudActions, HudState};
 use crate::ui::info_drawer;
 use crate::ui::seek_bar::PreviewCardAnimState;
 use crate::ui::settings::{self, DeleteConfirmOutcome, SettingsActions};
 use crate::ui::toasts::{ToastKind, ToastManager};
 use crate::ui::top_bar::{self, TopBarState};
 use crate::ui::{SettingsTab, ViewMode};
-use crate::video_ai::{self, VideoAiUpscaler};
-use crate::video_player::{FrameFormat, VideoFrame, VideoPlayer};
+use crate::video_player::{ColorMatrix, ColorRange, FrameFormat, VideoFrame, VideoInfo, VideoPlayer};
 use crate::viewport::Viewport;
 use crate::win_job;
 
-type AiOverlayDraw = (u64, Arc<RgbaImage>, [Pos2; 4], f32, Option<f32>);
+pub enum EarlyLaunch {
+    None,
+    Image {
+        path: PathBuf,
+        rx: Receiver<Result<DecodedImage, String>>,
+    },
+    Video {
+        path: PathBuf,
+        probe_rx: Receiver<Result<VideoInfo, String>>,
+        audio_rx: Receiver<Option<rodio::MixerDeviceSink>>,
+    },
+}
 
 const DEFAULT_MAX_IMAGE_SIDE: u32 = 8192;
 
@@ -74,46 +78,34 @@ pub struct FuwApp {
     fullscreen: bool,
 
     settings: AppSettings,
-    ai_upscaler: AiUpscaler,
-    video_ai: VideoAiUpscaler,
-    reconstruct: ReconstructEngine,
     scrub_preview: ScrubPreviewManager,
-    reconstruct_dl_queue: Vec<AiModelId>,
 
-    last_ai_view_sig: Option<(u64, AiModelId, [u32; 4])>,
-    ai_debounce_since: Option<Instant>,
-    last_ai_geom_sig: Option<(u64, u32, i32, i32, u8)>,
-    last_video_ai_seq: u64,
-    paused_video_rgba: Option<(u64, Arc<RgbaImage>)>,
-    paused_since: Option<Instant>,
-    last_paused_frame_seq: u64,
-
-    // Paused-frame Compare state
-    compare_active: bool,
-    compare_wipe_mode: bool,
-    compare_wipe_frac: f32,
-    compare_hold_original: bool,
     save_png_tx: Sender<Result<PathBuf, String>>,
     save_png_rx: Receiver<Result<PathBuf, String>>,
 
     gallery_thumb_size: f32,
 
-    // Folder scanner state
+    // Folder scanner state & active media tracking
     scan_generation: u64,
     scan_rx: Option<Receiver<ScanResult>>,
     scanning: bool,
     pending_select_path: Option<PathBuf>,
+    active_path: Option<PathBuf>,
+    early_img_rx: Option<(PathBuf, Receiver<Result<DecodedImage, String>>)>,
+    early_audio_rx: Option<Receiver<Option<rodio::MixerDeviceSink>>>,
 
     // Media loaders, caches & GPU renderer
     image_loader: ImageLoader,
     thumbnails: ThumbnailManager,
     gl_renderer: Option<Arc<Mutex<MediaGlRenderer>>>,
+    pending_gl_release_image: bool,
+    pending_gl_release_video: bool,
     fallback_tex: Option<(u64, egui::TextureHandle)>,
     filter_mode: FilterMode,
     anim_started: Instant,
     exif_cache: Option<(PathBuf, Vec<(ExifField, String)>)>,
 
-    // Video playback, scrubbing & audio device
+    // Video playback, scrubbing & audio device (initialized lazily)
     audio_sink: Option<rodio::MixerDeviceSink>,
     video_player: Option<VideoPlayer>,
     scrub_video_opened: Option<PathBuf>,
@@ -122,7 +114,6 @@ pub struct FuwApp {
     video_loop: bool,
     video_speed: f32,
     scrub_pos: Option<f64>,
-    scrub_hover_t: Option<f64>,
     scrub_was_playing: bool,
     scrub_live_preview: Option<PreviewFrame>,
     preview_card_anim: PreviewCardAnimState,
@@ -154,14 +145,13 @@ pub struct FuwApp {
 }
 
 impl FuwApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_path: Option<PathBuf>,
+        early: EarlyLaunch,
+    ) -> Self {
         win_job::apply_dark_titlebar(cc, theme::BASE_RGB, theme::TEXT_HI_RGB);
         theme::apply_theme(&cc.egui_ctx);
-
-        let mut audio_sink = rodio::DeviceSinkBuilder::open_default_sink().ok();
-        if let Some(sink) = &mut audio_sink {
-            sink.log_on_drop(false);
-        }
 
         let ctx = &cc.egui_ctx;
         let gl_renderer = cc
@@ -174,15 +164,34 @@ impl FuwApp {
             .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).max_texture_side())
             .unwrap_or(DEFAULT_MAX_IMAGE_SIDE);
 
-        let image_loader = ImageLoader::new(ctx, 4, max_image_side);
+        let mut image_loader = ImageLoader::new(ctx, 2, max_image_side);
         let thumbnails = ThumbnailManager::new(ctx, ffmpeg::available());
         let lang = i18n::load_saved();
         let settings = AppSettings::load();
-        let ai_upscaler = AiUpscaler::new(ctx);
-        let video_ai = VideoAiUpscaler::new(ctx);
-        let reconstruct = ReconstructEngine::new(ctx);
         let scrub_preview = ScrubPreviewManager::new(ctx);
         let (save_png_tx, save_png_rx) = unbounded();
+
+        let mut early_img_rx = None;
+        let mut early_audio_rx = None;
+        let mut early_probe = None;
+        match early {
+            EarlyLaunch::None => {}
+            EarlyLaunch::Image { path, rx } => match rx.try_recv() {
+                Ok(res) => image_loader.inject_decoded(path, res),
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    early_img_rx = Some((path, rx));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            },
+            EarlyLaunch::Video {
+                path,
+                probe_rx,
+                audio_rx,
+            } => {
+                early_audio_rx = Some(audio_rx);
+                early_probe = Some((path, probe_rx));
+            }
+        }
 
         let mut app = Self {
             lang,
@@ -208,24 +217,8 @@ impl FuwApp {
             fullscreen: false,
 
             settings,
-            ai_upscaler,
-            video_ai,
-            reconstruct,
             scrub_preview,
-            reconstruct_dl_queue: Vec::new(),
 
-            last_ai_view_sig: None,
-            ai_debounce_since: None,
-            last_ai_geom_sig: None,
-            last_video_ai_seq: 0,
-            paused_video_rgba: None,
-            paused_since: None,
-            last_paused_frame_seq: 0,
-
-            compare_active: false,
-            compare_wipe_mode: true,
-            compare_wipe_frac: 0.5,
-            compare_hold_original: false,
             save_png_tx,
             save_png_rx,
 
@@ -235,16 +228,21 @@ impl FuwApp {
             scan_rx: None,
             scanning: false,
             pending_select_path: None,
+            active_path: None,
+            early_img_rx,
+            early_audio_rx,
 
             image_loader,
             thumbnails,
             gl_renderer,
+            pending_gl_release_image: false,
+            pending_gl_release_video: false,
             fallback_tex: None,
             filter_mode: FilterMode::SharpLanczos,
             anim_started: Instant::now(),
             exif_cache: None,
 
-            audio_sink,
+            audio_sink: None,
             video_player: None,
             scrub_video_opened: None,
             video_volume: 1.0,
@@ -252,7 +250,6 @@ impl FuwApp {
             video_loop: false,
             video_speed: 1.0,
             scrub_pos: None,
-            scrub_hover_t: None,
             scrub_was_playing: false,
             scrub_live_preview: None,
             preview_card_anim: PreviewCardAnimState::default(),
@@ -279,10 +276,36 @@ impl FuwApp {
         };
 
         if let Some(path) = initial_path {
-            app.open_path(path, ctx);
+            app.open_path_with_early(path, early_probe, ctx);
         }
 
         app
+    }
+
+    fn ensure_audio_sink(&mut self) -> Option<rodio::mixer::Mixer> {
+        if self.audio_sink.is_none() {
+            let had_early = self.early_audio_rx.is_some();
+            if let Some(rx) = &self.early_audio_rx {
+                match rx.try_recv() {
+                    Ok(sink) => {
+                        self.early_audio_rx = None;
+                        self.audio_sink = sink;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => return None,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        self.early_audio_rx = None;
+                    }
+                }
+            }
+            if !had_early && self.audio_sink.is_none() {
+                let mut sink = rodio::DeviceSinkBuilder::open_default_sink().ok();
+                if let Some(s) = &mut sink {
+                    s.log_on_drop(false);
+                }
+                self.audio_sink = sink;
+            }
+        }
+        self.audio_sink.as_ref().map(|s| s.mixer().clone())
     }
 
     fn set_language(&mut self, lang: Language) {
@@ -305,65 +328,103 @@ impl FuwApp {
         self.scrub_video_opened = None;
         self.scrub_preview.clear();
         self.scrub_pos = None;
-        self.scrub_hover_t = None;
         self.scrub_was_playing = false;
         self.scrub_live_preview = None;
         self.preview_card_anim.reset();
-        self.video_ai.clear();
-        self.last_video_ai_seq = 0;
-        self.paused_video_rgba = None;
-        self.paused_since = None;
-        self.last_paused_frame_seq = 0;
-        self.reconstruct.clear_all();
-        self.compare_active = false;
-    }
-
-    fn maybe_auto_download(&mut self, model: AiModelId, ctx: &egui::Context) {
-        if !self.ai_upscaler.is_model_installed(model)
-            && matches!(
-                self.ai_upscaler.download_status(),
-                DownloadStatus::Idle | DownloadStatus::Error { .. }
-            )
-        {
-            self.ai_upscaler.start_download(model, ctx);
-        }
-    }
-
-    fn enqueue_model_downloads(&mut self, models: Vec<AiModelId>, ctx: &egui::Context) {
-        for m in models {
-            if !self.ai_upscaler.is_model_installed(m) && !self.reconstruct_dl_queue.contains(&m) {
-                self.reconstruct_dl_queue.push(m);
-            }
-        }
-        self.pump_download_queue(ctx);
-    }
-
-    fn pump_download_queue(&mut self, ctx: &egui::Context) {
-        if matches!(
-            self.ai_upscaler.download_status(),
-            DownloadStatus::Idle
-        ) {
-            while let Some(next_m) = self.reconstruct_dl_queue.first().copied() {
-                self.reconstruct_dl_queue.remove(0);
-                if !self.ai_upscaler.is_model_installed(next_m) {
-                    self.ai_upscaler.start_download(next_m, ctx);
-                    break;
-                }
-            }
-        }
     }
 
     fn open_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.open_path_with_early(path, None, ctx);
+    }
+
+    fn open_path_with_early(
+        &mut self,
+        path: PathBuf,
+        early_probe: Option<(PathBuf, Receiver<Result<VideoInfo, String>>)>,
+        ctx: &egui::Context,
+    ) {
         if path.is_dir() {
             self.start_scan(path, None, ctx);
         } else if path.is_file() {
-            let is_image = crate::media::classify(&path) == Some(MediaKind::Image);
-            if let Some(parent) = path.parent() {
-                self.start_scan(parent.to_path_buf(), Some(path.clone()), ctx);
-                if is_image {
-                    self.image_loader.request(&path, &[]);
+            let Some(kind) = crate::media::classify(&path) else {
+                self.toasts.push(self.lang.t().path_not_found, ToastKind::Error);
+                return;
+            };
+            let Some(parent) = path.parent() else {
+                return;
+            };
+            self.start_scan(parent.to_path_buf(), Some(path.clone()), ctx);
+
+            // Seed single-file entry immediately so double-clicked files start decoding/playing
+            // before the background folder walk completes.
+            if self.all_items.is_empty() {
+                let meta = std::fs::metadata(&path).ok();
+                let item = MediaItem {
+                    name: path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    ext: path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    kind,
+                    size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                    modified: meta.and_then(|m| m.modified().ok()),
+                    path: path.clone(),
+                };
+                self.all_items = vec![item];
+                self.filtered_indices = vec![0];
+            } else if let Some(found) = self
+                .filtered_indices
+                .iter()
+                .position(|&raw| paths_equal(&self.all_items[raw].path, &path))
+            {
+                self.select_index(found, ctx, false);
+                return;
+            }
+
+            self.selected_idx = Some(0);
+            self.active_path = Some(path.clone());
+            self.jump_input = String::from("1");
+            self.filmstrip_scroll_to_selected = true;
+            self.viewport.reset_all();
+            self.anim_started = Instant::now();
+            self.exif_cache = None;
+            self.fallback_tex = None;
+            self.stop_video();
+
+            match kind {
+                MediaKind::Image => {
+                    self.pending_gl_release_video = true;
+                    let waiting_early = self
+                        .early_img_rx
+                        .as_ref()
+                        .is_some_and(|(p, _)| paths_equal(p, &path));
+                    if !waiting_early && self.image_loader.get(&path).is_none() {
+                        self.image_loader.request(&path, &[]);
+                    }
+                }
+                MediaKind::Video => {
+                    self.pending_gl_release_image = true;
+                    let mixer = self.ensure_audio_sink();
+                    let mut vp = match early_probe {
+                        Some((ep, prx)) if paths_equal(&ep, &path) => {
+                            VideoPlayer::new_with_probe(&path, prx, mixer, true)
+                        }
+                        _ => VideoPlayer::new(&path, mixer, true),
+                    };
+                    vp.volume = self.video_volume;
+                    vp.muted = self.video_muted;
+                    vp.looping = self.video_loop && !self.slideshow;
+                    vp.speed = self.video_speed;
+                    self.video_player = Some(vp);
                 }
             }
+            self.update_title(ctx);
+            ctx.request_repaint();
         } else {
             self.toasts.push(self.lang.t().path_not_found, ToastKind::Error);
         }
@@ -378,6 +439,10 @@ impl FuwApp {
             self.all_items.clear();
             self.filtered_indices.clear();
             self.selected_idx = None;
+            self.active_path = None;
+            self.fallback_tex = None;
+            self.pending_gl_release_image = true;
+            self.pending_gl_release_video = true;
             self.exif_cache = None;
             self.viewport.reset_all();
         }
@@ -409,6 +474,7 @@ impl FuwApp {
                     let target = self
                         .pending_select_path
                         .take()
+                        .or_else(|| self.active_path.clone())
                         .or_else(|| self.current_item().map(|i| i.path.clone()));
                     self.rebuild_filtered(target.as_deref(), ctx);
                     ctx.request_repaint();
@@ -434,6 +500,10 @@ impl FuwApp {
         self.filtered_indices = filter_indices(&self.all_items, self.filter, &self.search_query);
         if self.filtered_indices.is_empty() {
             self.selected_idx = None;
+            self.active_path = None;
+            self.fallback_tex = None;
+            self.pending_gl_release_image = true;
+            self.pending_gl_release_video = true;
             self.stop_video();
             self.jump_input.clear();
             self.update_title(ctx);
@@ -454,16 +524,22 @@ impl FuwApp {
     fn select_index(&mut self, idx: usize, ctx: &egui::Context, force_reload: bool) {
         if self.filtered_indices.is_empty() {
             self.selected_idx = None;
+            self.active_path = None;
+            self.fallback_tex = None;
+            self.pending_gl_release_image = true;
+            self.pending_gl_release_video = true;
             self.stop_video();
             self.update_title(ctx);
             return;
         }
         let idx = idx.min(self.filtered_indices.len() - 1);
         let new_path = self.all_items[self.filtered_indices[idx]].path.clone();
+        let kind = self.all_items[self.filtered_indices[idx]].kind;
         let same_file = !force_reload
             && self
-                .current_item()
-                .map(|cur| paths_equal(&cur.path, &new_path))
+                .active_path
+                .as_deref()
+                .map(|cur| paths_equal(cur, &new_path))
                 .unwrap_or(false);
 
         self.selected_idx = Some(idx);
@@ -472,38 +548,41 @@ impl FuwApp {
         self.slideshow_tick = Instant::now();
 
         if same_file {
+            if kind == MediaKind::Image
+                && self.filtered_indices.len() > 1
+                && self.image_loader.get(&new_path).is_some()
+            {
+                let neighbors = self.neighbor_image_paths(idx);
+                if !neighbors.is_empty() {
+                    self.image_loader.request(&new_path, &neighbors);
+                }
+            }
             self.update_title(ctx);
             return;
         }
 
+        self.active_path = Some(new_path.clone());
         self.viewport.reset_all();
-        self.ai_upscaler.clear_cache();
-        self.last_ai_view_sig = None;
-        self.last_ai_geom_sig = None;
-        self.ai_debounce_since = None;
         self.anim_started = Instant::now();
         self.exif_cache = None;
+        self.fallback_tex = None;
         self.stop_video();
 
-        let kind = self.all_items[self.filtered_indices[idx]].kind;
         match kind {
             MediaKind::Image => {
+                self.pending_gl_release_video = true;
                 let neighbors = self.neighbor_image_paths(idx);
                 self.image_loader.request(&new_path, &neighbors);
             }
             MediaKind::Video => {
-                let mixer = self.audio_sink.as_ref().map(|s| s.mixer().clone());
+                self.pending_gl_release_image = true;
+                let mixer = self.ensure_audio_sink();
                 let mut vp = VideoPlayer::new(&new_path, mixer, true);
                 vp.volume = self.video_volume;
                 vp.muted = self.video_muted;
                 vp.looping = self.video_loop && !self.slideshow;
                 vp.speed = self.video_speed;
                 self.video_player = Some(vp);
-
-                let neighbors = self.neighbor_image_paths(idx);
-                if let Some((first, rest)) = neighbors.split_first() {
-                    self.image_loader.request(first, rest);
-                }
             }
         }
 
@@ -516,7 +595,7 @@ impl FuwApp {
         if len <= 1 {
             return Vec::new();
         }
-        let offsets: [isize; 3] = [1, -1, 2];
+        let offsets: [isize; 2] = [1, -1];
         let mut out = Vec::new();
         for off in offsets {
             let i = ((center as isize + off).rem_euclid(len as isize)) as usize;
@@ -651,6 +730,10 @@ impl FuwApp {
 
         if self.filtered_indices.is_empty() {
             self.selected_idx = None;
+            self.active_path = None;
+            self.fallback_tex = None;
+            self.pending_gl_release_image = true;
+            self.pending_gl_release_video = true;
             self.stop_video();
             self.jump_input.clear();
             self.update_title(ctx);
@@ -722,128 +805,47 @@ impl FuwApp {
         }
     }
 
-    fn reset_video_ai_state(&mut self) {
-        self.video_ai.clear();
-        self.last_video_ai_seq = 0;
-        self.paused_video_rgba = None;
-        self.paused_since = None;
-        self.reconstruct.cancel();
-        self.reconstruct.clear_active();
-        self.compare_active = false;
-    }
-
-    fn current_reconstruct_plan(&self, ppp: f32) -> ReconstructPlan {
-        let flux_ready = self
-            .ai_upscaler
-            .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL);
-        let Some(vp) = &self.video_player else {
-            return reconstruct::plan_reconstruction(1280, 720, None, &self.settings, flux_ready);
-        };
-        let [fw, fh] = vp.out_dimensions();
-        let content = vec2(fw.max(2) as f32, fh.max(2) as f32);
-        let canvas_rect = Rect::from_min_size(Pos2::ZERO, self.last_canvas_size);
-        let zoomed_roi = if !self.viewport.is_fit() {
-            self.viewport
-                .visible_content_rect(content, canvas_rect, true, ppp)
-                .map(|[vx, vy, vw, vh]| {
-                    let x0 = vx.saturating_sub(32);
-                    let y0 = vy.saturating_sub(32);
-                    let x1 = vx.saturating_add(vw).saturating_add(32).min(fw.max(2));
-                    let y1 = vy.saturating_add(vh).saturating_add(32).min(fh.max(2));
-                    [x0, y0, x1.saturating_sub(x0).max(2), y1.saturating_sub(y0).max(2)]
-                })
-        } else {
-            None
-        };
-        reconstruct::plan_reconstruction(
-            fw.max(2),
-            fh.max(2),
-            zoomed_roi,
-            &self.settings,
-            flux_ready,
-        )
-    }
-
-    fn trigger_reconstruct(&mut self, ctx: &egui::Context) {
-        let Some(vp) = &mut self.video_player else {
-            return;
-        };
-        if vp.is_playing() {
-            self.toasts
-                .push(self.lang.t().reconstruct_pause_first, ToastKind::Warning);
-            return;
-        }
-        let Some(frame) = vp.current_frame().cloned() else {
-            return;
-        };
-
-        let ppp = ctx.pixels_per_point();
-        let mut plan = self.current_reconstruct_plan(ppp);
-
-        // Restore instantly if this exact frame + model was already reconstructed cleanly!
-        if self
-            .reconstruct
-            .restore_for_frame_model(frame.seq, plan.model)
-            .is_some()
-        {
-            self.compare_active = true;
-            return;
-        }
-
-        if !self.ai_upscaler.is_model_installed(plan.model) {
-            if plan.model == reconstruct::RECONSTRUCT_DIFFUSION_MODEL {
-                self.enqueue_model_downloads(vec![reconstruct::RECONSTRUCT_DIFFUSION_MODEL], ctx);
-                self.toasts
-                    .push(self.lang.t().ai_badge_downloading, ToastKind::Info);
-                return;
-            }
-            let alt = if plan.model == reconstruct::RECONSTRUCT_QUALITY_MODEL {
-                reconstruct::RECONSTRUCT_FAST_MODEL
-            } else {
-                reconstruct::RECONSTRUCT_QUALITY_MODEL
-            };
-            if self.ai_upscaler.is_model_installed(alt) {
-                plan.model = alt;
-                let spec = ai_upscaler::model_spec(alt);
-                plan.tile_in = spec.tile_in;
-                plan.tile_pad = spec.tile_pad;
-            } else {
-                // Trigger automatic download of the active planned model first, then its companion.
-                self.enqueue_model_downloads(vec![plan.model, alt], ctx);
-                self.toasts
-                    .push(self.lang.t().ai_badge_downloading, ToastKind::Info);
-                return;
-            }
-        }
-
-        if let Err(err) = self.reconstruct.start(frame, plan) {
-            self.toasts.push(err, ToastKind::Error);
-        } else {
-            self.compare_active = false;
-        }
-    }
-
-    fn save_current_or_reconstructed_png(&mut self, ctx: &egui::Context) {
+    fn save_current_png(&mut self, ctx: &egui::Context) {
         let Some(item) = self.current_item().cloned() else {
             return;
         };
-        let (img_arc, suffix) = if let Some(res) = self
-            .reconstruct
-            .active()
-            .filter(|_r| self.compare_active || !self.video_player.as_ref().is_some_and(|vp| vp.is_playing()))
-        {
-            (res.image.clone(), format!("_reconstructed_{}x", res.scale))
-        } else if let Some(vp) = &self.video_player {
+
+        enum ExportSource {
+            Ready(Arc<RgbaImage>),
+            DecodeOnDisk {
+                path: PathBuf,
+                frame_idx: usize,
+                max_side: u32,
+            },
+        }
+
+        let (src, suffix) = if let Some(vp) = &self.video_player {
             let Some(frame) = vp.current_frame() else {
                 return;
             };
-            let Some(rgba) = video_ai::video_frame_to_rgba(frame) else {
+            let Some(rgba) = video_frame_to_rgba(frame) else {
                 return;
             };
-            (Arc::new(rgba), "_frame".to_string())
+            (ExportSource::Ready(Arc::new(rgba)), "_frame")
         } else if let Some(loaded) = self.image_loader.get(&item.path) {
             let (f_idx, _) = loaded.frame_at(self.anim_started.elapsed());
-            (loaded.frames[f_idx].clone(), "_export".to_string())
+            if let Some(rgba) = loaded.frame_rgba(f_idx) {
+                (ExportSource::Ready(rgba), "_export")
+            } else {
+                let max_side = self
+                    .gl_renderer
+                    .as_ref()
+                    .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).max_texture_side())
+                    .unwrap_or(DEFAULT_MAX_IMAGE_SIDE);
+                (
+                    ExportSource::DecodeOnDisk {
+                        path: item.path.clone(),
+                        frame_idx: f_idx,
+                        max_side,
+                    },
+                    "_export",
+                )
+            }
         } else {
             return;
         };
@@ -876,12 +878,35 @@ impl FuwApp {
             dlg = dlg.set_directory(dir);
         }
         if let Some(dest) = dlg.save_file() {
-            reconstruct::save_reconstruct_png_async(
-                img_arc,
-                dest,
-                self.save_png_tx.clone(),
-                ctx.clone(),
-            );
+            let tx = self.save_png_tx.clone();
+            let c = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("fuw-save-png".into())
+                .spawn(move || {
+                    let res = (|| -> Result<PathBuf, String> {
+                        let img = match src {
+                            ExportSource::Ready(arc) => arc,
+                            ExportSource::DecodeOnDisk {
+                                path,
+                                frame_idx,
+                                max_side,
+                            } => {
+                                let dec = decode_file(&path, max_side)?;
+                                let frame = dec
+                                    .frames
+                                    .into_iter()
+                                    .nth(frame_idx)
+                                    .ok_or_else(|| "Frame unavailable".to_string())?;
+                                Arc::new(frame.image)
+                            }
+                        };
+                        img.save_with_format(&dest, image::ImageFormat::Png)
+                            .map_err(|e| e.to_string())?;
+                        Ok(dest)
+                    })();
+                    let _ = tx.send(res);
+                    c.request_repaint();
+                });
         }
     }
 
@@ -894,11 +919,6 @@ impl FuwApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // Hold C peeks original during Compare
-        self.compare_hold_original = self.compare_active
-            && !ctx.egui_wants_keyboard_input()
-            && ctx.input(|i| i.key_down(Key::C));
-
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.pending_delete.is_some() {
                 self.pending_delete = None;
@@ -906,14 +926,6 @@ impl FuwApp {
             }
             if self.show_settings {
                 self.show_settings = false;
-                return;
-            }
-            if self.reconstruct.is_busy() {
-                self.reconstruct.cancel();
-                return;
-            }
-            if self.compare_active {
-                self.compare_active = false;
                 return;
             }
             if self.fullscreen {
@@ -950,7 +962,7 @@ impl FuwApp {
             return;
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
-            self.save_current_or_reconstructed_png(ctx);
+            self.save_current_png(ctx);
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F12)) {
@@ -994,8 +1006,6 @@ impl FuwApp {
             step_back,
             step_fwd,
             toggle_filter,
-            key_e,
-            key_x,
         ) = ctx.input(|i| {
             let s = i.modifiers.shift;
             (
@@ -1029,8 +1039,6 @@ impl FuwApp {
                 !i.modifiers.ctrl && i.key_pressed(Key::Comma),
                 i.key_pressed(Key::Period),
                 i.key_pressed(Key::N),
-                i.key_pressed(Key::E),
-                i.key_pressed(Key::X),
             )
         });
 
@@ -1078,13 +1086,11 @@ impl FuwApp {
                     if let Some(vp) = &mut self.video_player {
                         vp.skip(delta);
                     }
-                    self.reset_video_ai_state();
                 } else if arrow_right {
                     let delta = if shift { 1.0 } else { 5.0 };
                     if let Some(vp) = &mut self.video_player {
                         vp.skip(delta);
                     }
-                    self.reset_video_ai_state();
                 }
                 if arrow_up || arrow_down {
                     let delta = if arrow_up { 0.05 } else { -0.05 };
@@ -1110,10 +1116,6 @@ impl FuwApp {
             if space {
                 if let Some(vp) = &mut self.video_player {
                     vp.toggle_play();
-                    if vp.is_playing() {
-                        self.reconstruct.cancel();
-                        self.compare_active = false;
-                    }
                 } else {
                     self.step_next(ctx);
                 }
@@ -1165,22 +1167,10 @@ impl FuwApp {
                 if let Some(vp) = &mut self.video_player {
                     vp.step_backward();
                 }
-                self.reset_video_ai_state();
             }
             if step_fwd {
                 if let Some(vp) = &mut self.video_player {
                     vp.step_forward(ctx);
-                }
-                self.reset_video_ai_state();
-            }
-            if is_video && key_e {
-                self.trigger_reconstruct(ctx);
-            }
-            if is_video && key_x && self.reconstruct.active().is_some() {
-                if self.compare_active {
-                    self.compare_wipe_mode = !self.compare_wipe_mode;
-                } else {
-                    self.compare_active = true;
                 }
             }
         }
@@ -1256,34 +1246,15 @@ impl FuwApp {
         if act.toggle_play {
             if let Some(vp) = &mut self.video_player {
                 vp.toggle_play();
-                if vp.is_playing() {
-                    self.reconstruct.cancel();
-                    self.compare_active = false;
-                }
             }
         }
         if act.scrub_started {
             if let Some(vp) = &mut self.video_player {
                 self.scrub_was_playing = vp.pause_for_scrub();
             }
-            self.compare_active = false;
-            self.reconstruct.cancel();
         }
-        if let Some((pt, track_w)) = act.preview_requested_at {
-            let card_side = if self
-                .video_player
-                .as_ref()
-                .and_then(|vp| vp.info.as_ref())
-                .is_some_and(|i| i.height > i.width)
-            {
-                (200.0 * ppp).round() as u32
-            } else {
-                (240.0 * ppp).round() as u32
-            };
-            let pf = self.scrub_preview.request(pt, track_w * ppp, card_side);
-            if act.scrub_dragged_to.is_some() {
-                self.scrub_live_preview = pf;
-            }
+        if act.scrub_dragged_to.is_some() {
+            self.scrub_live_preview = act.scrub_live_preview;
         }
         if let Some(target) = act.scrub_committed_to {
             if let Some(vp) = &mut self.video_player {
@@ -1293,25 +1264,21 @@ impl FuwApp {
             self.scrub_live_preview = None;
             self.scrub_preview.end_hover();
             self.preview_card_anim.reset();
-            self.reset_video_ai_state();
         }
         if let Some(delta) = act.skip_delta {
             if let Some(vp) = &mut self.video_player {
                 vp.skip(delta);
             }
-            self.reset_video_ai_state();
         }
         if act.step_back {
             if let Some(vp) = &mut self.video_player {
                 vp.step_backward();
             }
-            self.reset_video_ai_state();
         }
         if act.step_fwd {
             if let Some(vp) = &mut self.video_player {
                 vp.step_forward(ctx);
             }
-            self.reset_video_ai_state();
         }
         if let Some(spd) = act.set_speed {
             self.video_speed = spd;
@@ -1344,39 +1311,10 @@ impl FuwApp {
             self.toggle_fullscreen(ctx);
         }
         if act.settings_changed {
-            if self.settings.video_enhance_mode != VideoEnhanceMode::Off
-                || self.settings.upscale_mode != UpscaleMode::Off
-            {
+            if self.settings.video_enhance_mode != VideoEnhanceMode::Off {
                 self.filter_mode = FilterMode::SharpLanczos;
             }
-            self.ai_upscaler.clear_cache();
-            self.last_ai_view_sig = None;
             self.settings.save();
-            if self.settings.upscale_mode == UpscaleMode::AiSuperRes {
-                self.maybe_auto_download(self.settings.ai_model, ctx);
-            }
-        }
-        if act.video_enhance_changed {
-            self.video_ai.clear();
-            self.last_video_ai_seq = 0;
-            if self.settings.video_enhance_mode == VideoEnhanceMode::AiRealtime {
-                self.maybe_auto_download(self.settings.video_ai_model, ctx);
-            }
-        }
-        if act.download_video_model {
-            self.maybe_auto_download(self.settings.video_ai_model, ctx);
-        }
-        if act.start_reconstruct {
-            self.trigger_reconstruct(ctx);
-        }
-        if act.cancel_reconstruct {
-            self.reconstruct.cancel();
-        }
-        if let Some(models) = act.download_reconstruct_models {
-            self.enqueue_model_downloads(models, ctx);
-        }
-        if act.toggle_compare && self.reconstruct.active().is_some() {
-            self.compare_active = !self.compare_active;
         }
         if let Some(f) = act.zoom_delta {
             self.zoom_step(f, ppp);
@@ -1400,7 +1338,7 @@ impl FuwApp {
             );
         }
         if act.save_frame_png {
-            self.save_current_or_reconstructed_png(ctx);
+            self.save_current_png(ctx);
         }
     }
 
@@ -1452,9 +1390,8 @@ impl FuwApp {
         enum ActiveMedia {
             Image {
                 frame_id: u64,
-                image: Arc<RgbaImage>,
+                image: Option<Arc<RgbaImage>>,
                 size: Vec2,
-                animated: bool,
             },
             Video {
                 frame: VideoFrame,
@@ -1472,13 +1409,30 @@ impl FuwApp {
                     if loaded.is_animated() && wait < Duration::MAX {
                         ctx.request_repaint_after(wait.min(Duration::from_millis(50)));
                     }
-                    let content = vec2(loaded.size[0] as f32, loaded.size[1] as f32);
-                    active_media = Some(ActiveMedia::Image {
-                        frame_id: loaded.frame_ids[f_idx],
-                        image: loaded.frames[f_idx].clone(),
-                        size: content,
-                        animated: loaded.is_animated(),
+                    let frame_id = loaded.frame_ids[f_idx];
+                    let gl_has_frame = self.gl_renderer.as_ref().is_some_and(|r| {
+                        r.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .uploaded_image_frame_id()
+                            == Some(frame_id)
                     });
+                    if !loaded.is_animated() && loaded.has_cpu_pixels() && gl_has_frame {
+                        self.image_loader.release_cpu_pixels(&item.path);
+                    }
+                    let img_opt = loaded.frame_rgba(f_idx);
+                    if img_opt.is_none() && (!gl_has_frame || self.gl_renderer.is_none()) {
+                        self.image_loader.forget(&item.path);
+                        self.image_loader.request(&item.path, &[]);
+                        status_msg = Some((t.loading_image.into(), false));
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    } else {
+                        let content = vec2(loaded.size[0] as f32, loaded.size[1] as f32);
+                        active_media = Some(ActiveMedia::Image {
+                            frame_id,
+                            image: img_opt,
+                            size: content,
+                        });
+                    }
                 } else if let Some(err) = self.image_loader.error(&item.path) {
                     status_msg = Some((format!("{}\n{err}", t.image_open_err_prefix), true));
                 } else {
@@ -1603,204 +1557,14 @@ impl FuwApp {
                     .physical_scale(content, canvas_rect.size(), allow_upscale, ppp);
             image_phys_scale = phys_scale;
 
-            let mut ai_overlay: Option<AiOverlayDraw> = None;
-            let image_enable_fsr = self.settings.upscale_mode != UpscaleMode::Off;
-            let mut video_enable_fsr = false;
-            let mut video_restore_strength = 0.0_f32;
-            let reconstruct_busy = self.reconstruct.is_busy();
-
-            match &media {
-                ActiveMedia::Image {
-                    frame_id,
-                    image,
-                    animated: false,
-                    ..
-                } if !reconstruct_busy => {
-                    if self.settings.upscale_mode == UpscaleMode::AiSuperRes
-                        && self.filter_mode == FilterMode::SharpLanczos
-                        && phys_scale >= self.settings.ai_zoom_threshold
-                    {
-                        ai_overlay = self.update_cropped_ai_overlay(
-                            ctx,
-                            *frame_id,
-                            image,
-                            self.settings.ai_model,
-                            content,
-                            canvas_rect,
-                            allow_upscale,
-                            ppp,
-                            phys_scale,
-                        );
-                    }
-                }
-                ActiveMedia::Video { frame, .. } => {
-                    // 1. Progressive reveal while reconstruction runs on paused frame.
-                    if reconstruct_busy {
-                        if let Some(prog) = self.reconstruct.progress() {
-                            if let Some(partial) = &prog.partial {
-                                let [rx, ry, rw, rh] = prog.roi;
-                                let sf = (partial.width() as f32 / rw.max(1) as f32).max(1.0);
-                                let ov_quad = self.viewport.sub_quad(
-                                    content,
-                                    vec2(rx as f32, ry as f32),
-                                    vec2((rx + rw) as f32, (ry + rh) as f32),
-                                    canvas_rect,
-                                    allow_upscale,
-                                    ppp,
-                                );
-                                let prog_seq = crate::reconstruct::RECONSTRUCT_SEQ_BIT
-                                    | ((prog.done as u64) << 32)
-                                    | (frame.seq & 0xFFFF_FFFF);
-                                ai_overlay = Some((
-                                    prog_seq,
-                                    partial.clone(),
-                                    ov_quad,
-                                    phys_scale / sf,
-                                    None,
-                                ));
-                            }
-                        }
-                    } else if self.compare_active && !self.compare_hold_original {
-                        if let Some(res) = self
-                            .reconstruct
-                            .active()
-                            .filter(|r| r.frame_seq == frame.seq)
-                        {
-                            let [rx, ry, rw, rh] = res.roi;
-                            let sf = (res.image.width() as f32 / rw.max(1) as f32).max(1.0);
-                            let ov_quad = self.viewport.sub_quad(
-                                content,
-                                vec2(rx as f32, ry as f32),
-                                vec2((rx + rw) as f32, (ry + rh) as f32),
-                                canvas_rect,
-                                allow_upscale,
-                                ppp,
-                            );
-                            let wipe_x = if self.compare_wipe_mode {
-                                Some(
-                                    canvas_rect.left()
-                                        + canvas_rect.width() * self.compare_wipe_frac.clamp(0.02, 0.98),
-                                )
-                            } else {
-                                None
-                            };
-                            ai_overlay = Some((
-                                res.seq,
-                                res.image.clone(),
-                                ov_quad,
-                                phys_scale / sf,
-                                wipe_x,
-                            ));
-                        }
-                    } else if self.filter_mode == FilterMode::SharpLanczos && !self.compare_active {
-                        match self.settings.video_enhance_mode {
-                            VideoEnhanceMode::Off => {}
-                            VideoEnhanceMode::GpuRestore => {
-                                video_enable_fsr = true;
-                                video_restore_strength = self.settings.video_restore_strength;
-                            }
-                            VideoEnhanceMode::AiRealtime => {
-                                if matches!(self.ai_upscaler.download_status(), DownloadStatus::Idle)
-                                {
-                                    let vmodel = self.settings.video_ai_model;
-                                    let spec = ai_upscaler::model_spec(vmodel);
-                                    let paused = self
-                                        .video_player
-                                        .as_ref()
-                                        .is_some_and(|vp| !vp.is_playing());
-                                    let vpath = ai_upscaler::model_path(vmodel)
-                                        .filter(|p| ai_upscaler::is_model_installed_at(p));
-
-                                    if let Some(mpath) = vpath {
-                                        if video_ai::can_run_realtime(
-                                            frame.width,
-                                            frame.height,
-                                            spec.scale,
-                                        ) {
-                                            if frame.seq != self.last_video_ai_seq {
-                                                self.last_video_ai_seq = frame.seq;
-                                                self.video_ai.submit_frame(
-                                                    frame.clone(),
-                                                    vmodel,
-                                                    mpath,
-                                                );
-                                            }
-                                            if let Some(res) = self
-                                                .video_ai
-                                                .current_result()
-                                                .filter(|r| r.model == vmodel)
-                                            {
-                                                if !paused || res.source_seq == frame.seq {
-                                                    ai_overlay = Some((
-                                                        (1u64 << 63) | res.seq,
-                                                        res.image.clone(),
-                                                        quad,
-                                                        phys_scale / res.scale as f32,
-                                                        None,
-                                                    ));
-                                                }
-                                            }
-                                            if ai_overlay.is_none() {
-                                                video_enable_fsr = true;
-                                                video_restore_strength =
-                                                    self.settings.video_restore_strength;
-                                            }
-                                        } else if paused
-                                            && phys_scale >= self.settings.ai_zoom_threshold
-                                        {
-                                            let crop_model = if ai_upscaler::model_path(
-                                                self.settings.ai_model,
-                                            )
-                                            .is_some_and(|p| ai_upscaler::is_model_installed_at(&p))
-                                            {
-                                                self.settings.ai_model
-                                            } else {
-                                                vmodel
-                                            };
-                                            let need_conv = self
-                                                .paused_video_rgba
-                                                .as_ref()
-                                                .map(|(s, _)| *s != frame.seq)
-                                                .unwrap_or(true);
-                                            if need_conv {
-                                                if let Some(rgba) =
-                                                    video_ai::video_frame_to_rgba(frame)
-                                                {
-                                                    self.paused_video_rgba =
-                                                        Some((frame.seq, Arc::new(rgba)));
-                                                }
-                                            }
-                                            if let Some((_, paused_img)) =
-                                                self.paused_video_rgba.clone()
-                                            {
-                                                video_enable_fsr = true;
-                                                video_restore_strength =
-                                                    self.settings.video_restore_strength;
-                                                ai_overlay = self.update_cropped_ai_overlay(
-                                                    ctx,
-                                                    (1u64 << 62) | frame.seq,
-                                                    &paused_img,
-                                                    crop_model,
-                                                    content,
-                                                    canvas_rect,
-                                                    allow_upscale,
-                                                    ppp,
-                                                    phys_scale,
-                                                );
-                                            }
-                                        } else {
-                                            video_enable_fsr = true;
-                                            video_restore_strength =
-                                                self.settings.video_restore_strength;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            let video_enable_fsr = item.is_video()
+                && self.filter_mode == FilterMode::SharpLanczos
+                && self.settings.video_enhance_mode == VideoEnhanceMode::GpuRestore;
+            let video_restore_strength = if video_enable_fsr {
+                self.settings.video_restore_strength
+            } else {
+                0.0
+            };
 
             let show_live_scrub = item.is_video()
                 && self.scrub_pos.is_some()
@@ -1815,94 +1579,55 @@ impl FuwApp {
             } else if let Some(renderer) = &self.gl_renderer {
                 let renderer = renderer.clone();
                 let filter = self.filter_mode;
-                let sharpness = self.settings.gpu_sharpness;
                 let bg_linear = bg_canvas_linear();
+                let rel_img = std::mem::take(&mut self.pending_gl_release_image);
+                let rel_vid = std::mem::take(&mut self.pending_gl_release_video);
                 let painter = ui.painter_at(canvas_rect);
                 let cb = egui::PaintCallback {
                     rect: canvas_rect,
                     callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
                         let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
+                        let gl = gl_painter.gl();
+                        if rel_img {
+                            r.release_image_slot(gl);
+                        }
+                        if rel_vid {
+                            r.release_video_slot(gl);
+                        }
                         match &media {
-                            ActiveMedia::Image {
-                                frame_id, image, ..
-                            } => {
+                            ActiveMedia::Image { frame_id, image, .. } => {
                                 r.draw_image(
-                                    gl_painter.gl(),
+                                    gl,
                                     &info,
                                     quad,
                                     phys_scale,
                                     filter,
-                                    image_enable_fsr,
-                                    sharpness,
                                     bg_linear,
                                     *frame_id,
-                                    image,
+                                    image.as_deref(),
                                 );
-                                if let Some((ai_seq, ai_img, ai_quad, ai_phys, wipe_x)) =
-                                    &ai_overlay
-                                {
-                                    r.draw_ai_overlay_with_wipe(
-                                        gl_painter.gl(),
-                                        &info,
-                                        *ai_quad,
-                                        *ai_phys,
-                                        sharpness,
-                                        bg_linear,
-                                        *ai_seq,
-                                        ai_img,
-                                        *wipe_x,
-                                    );
-                                }
                             }
                             ActiveMedia::Video { frame, .. } => {
-                                if let Some((ai_seq, ai_img, ai_quad, ai_phys, wipe_x)) =
-                                    &ai_overlay
-                                {
-                                    let is_full_realtime = *ai_seq >= (1u64 << 63) && wipe_x.is_none();
-                                    if !is_full_realtime {
-                                        r.draw_video_frame(
-                                            gl_painter.gl(),
-                                            &info,
-                                            quad,
-                                            phys_scale,
-                                            filter,
-                                            video_enable_fsr,
-                                            video_restore_strength,
-                                            bg_linear,
-                                            frame,
-                                        );
-                                    }
-                                    r.draw_ai_overlay_with_wipe(
-                                        gl_painter.gl(),
-                                        &info,
-                                        *ai_quad,
-                                        *ai_phys,
-                                        sharpness,
-                                        bg_linear,
-                                        *ai_seq,
-                                        ai_img,
-                                        *wipe_x,
-                                    );
-                                } else {
-                                    r.draw_video_frame(
-                                        gl_painter.gl(),
-                                        &info,
-                                        quad,
-                                        phys_scale,
-                                        filter,
-                                        video_enable_fsr,
-                                        video_restore_strength,
-                                        bg_linear,
-                                        frame,
-                                    );
-                                }
+                                r.draw_video_frame(
+                                    gl,
+                                    &info,
+                                    quad,
+                                    phys_scale,
+                                    filter,
+                                    video_enable_fsr,
+                                    video_restore_strength,
+                                    bg_linear,
+                                    frame,
+                                );
                             }
                         }
                     })),
                 };
                 painter.add(cb);
             } else if let ActiveMedia::Image {
-                frame_id, image, ..
+                frame_id,
+                image: Some(image),
+                ..
             } = &media
             {
                 let tex_id = self.ensure_fallback_image_tex(ctx, *frame_id, image);
@@ -2005,44 +1730,13 @@ impl FuwApp {
             }
         }
 
-        // Video HUD / Image Toolbar / Reconstruction Overlays / Perf Overlay
+        // Video HUD / Image Toolbar / Perf Overlay
         if item.is_video() {
             let mut hud_act = HudActions::default();
             if self.video_player.as_ref().is_some_and(|vp| vp.error.is_none() || vp.is_ready()) {
-                let rec_plan = self.current_reconstruct_plan(ppp);
-                let models_ready = self
-                    .ai_upscaler
-                    .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL)
-                    || self
-                        .ai_upscaler
-                        .is_model_installed(reconstruct::RECONSTRUCT_QUALITY_MODEL)
-                    || self
-                        .ai_upscaler
-                        .is_model_installed(reconstruct::RECONSTRUCT_FAST_MODEL);
-                let downloading_any = !matches!(
-                    self.ai_upscaler.download_status(),
-                    DownloadStatus::Idle | DownloadStatus::Error { .. }
-                );
-                let v_installed = self
-                    .ai_upscaler
-                    .is_model_installed(self.settings.video_ai_model);
-                let rec_prog = self.reconstruct.progress().cloned();
-                let rec_busy = self.reconstruct.is_busy();
-                let has_cmp = self.reconstruct.active().is_some();
-
-                let mut sb_stats = self.scrub_preview.stats();
+                let sb_stats = self.scrub_preview.stats();
                 let sb_frac = self.scrub_preview.storyboard_fraction();
-                let latest_prev = if let Some(ht) = self.scrub_hover_t {
-                    self.scrub_preview.request(
-                        ht,
-                        (canvas_rect.width() - 120.0).max(200.0) * ppp,
-                        (240.0 * ppp).round() as u32,
-                    )
-                } else {
-                    None
-                };
-
-                if let Some(vp) = &self.video_player {
+                if let Some(vp) = self.video_player.as_ref() {
                     let mut hs = HudState {
                         lang: self.lang,
                         t: &t,
@@ -2053,11 +1747,10 @@ impl FuwApp {
                         duration: vp.duration(),
                         video_dims: vp.out_dimensions(),
                         storyboard_frac: sb_frac,
-                        scrub_stats: &mut sb_stats,
+                        scrub_stats: &sb_stats,
+                        scrub_preview: &mut self.scrub_preview,
                         preview_card_anim: &mut self.preview_card_anim,
                         scrub_pos: &mut self.scrub_pos,
-                        scrub_hover_t: &mut self.scrub_hover_t,
-                        latest_preview: latest_prev.as_ref(),
                         show_remaining: &mut self.hud_show_remaining,
                         speed: vp.speed,
                         muted: self.video_muted,
@@ -2066,16 +1759,6 @@ impl FuwApp {
                         fullscreen: self.fullscreen,
                         settings: &mut self.settings,
                         filter_mode: &mut self.filter_mode,
-                        video_ai_backend: self.video_ai.active_backend(),
-                        video_ai_ms: self.video_ai.last_ms(),
-                        video_ai_installed: v_installed,
-                        downloading_any,
-                        reconstruct_busy: rec_busy,
-                        reconstruct_progress: rec_prog.as_ref(),
-                        reconstruct_plan: &rec_plan,
-                        reconstruct_models_ready: models_ready,
-                        has_compare: has_cmp,
-                        compare_active: self.compare_active,
                     };
                     hud_act = hud::render_video_hud(ctx, &mut hs);
                 }
@@ -2084,48 +1767,9 @@ impl FuwApp {
                 }
                 self.apply_hud_actions(hud_act, ctx);
             }
-
-            if self.reconstruct.is_busy() {
-                if hud::render_reconstruct_progress_overlay(
-                    ctx,
-                    canvas_rect,
-                    &t,
-                    self.reconstruct.progress(),
-                    hud_alpha > 0.1,
-                ) {
-                    self.reconstruct.cancel();
-                }
-            } else if self.compare_active {
-                if let Some(res) = self.reconstruct.active().cloned() {
-                    let cmp_act: CompareOverlayActions = hud::render_compare_overlay(
-                        ctx,
-                        canvas_rect,
-                        &t,
-                        &res,
-                        self.compare_wipe_mode,
-                        &mut self.compare_wipe_frac,
-                        self.compare_hold_original,
-                        hud_alpha > 0.1,
-                    );
-                    if let Some(m) = cmp_act.set_reconstruct_mode {
-                        self.settings.reconstruct_mode = m;
-                        self.settings.save();
-                        self.trigger_reconstruct(ctx);
-                    }
-                    if cmp_act.toggle_wipe {
-                        self.compare_wipe_mode = !self.compare_wipe_mode;
-                    }
-                    if cmp_act.save_png {
-                        self.save_current_or_reconstructed_png(ctx);
-                    }
-                    if cmp_act.discard {
-                        self.compare_active = false;
-                    }
-                }
-            }
         } else {
             // Image floating bottom-right toolbar
-            let mut img_act = hud::render_image_toolbar(
+            let img_act = hud::render_image_toolbar(
                 ctx,
                 canvas_rect,
                 hud_alpha,
@@ -2134,12 +1778,10 @@ impl FuwApp {
                 self.viewport.mode,
                 image_phys_scale,
                 &mut self.filter_mode,
-                &mut self.settings,
             );
             if img_act.interact_active {
                 *hud_interact_out = true;
             }
-            img_act.video_enhance_changed = false;
             self.apply_hud_actions(img_act, ctx);
         }
 
@@ -2150,129 +1792,16 @@ impl FuwApp {
                 .as_ref()
                 .map(|v| v.late_frames())
                 .unwrap_or(0);
-            let backend = self
-                .reconstruct
-                .active_backend()
-                .or_else(|| self.video_ai.active_backend())
-                .or_else(|| self.ai_upscaler.active_backend());
-            hud::render_perf_overlay(
-                ctx,
-                canvas_rect,
-                &self.scrub_preview.stats(),
-                ql,
-                lf,
-                backend,
-            );
+            hud::render_perf_overlay(ctx, canvas_rect, &self.scrub_preview.stats(), ql, lf);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn update_cropped_ai_overlay(
-        &mut self,
-        ctx: &egui::Context,
-        frame_id: u64,
-        image: &Arc<RgbaImage>,
-        model: AiModelId,
-        content: Vec2,
-        canvas_rect: Rect,
-        allow_upscale: bool,
-        ppp: f32,
-        phys_scale: f32,
-    ) -> Option<AiOverlayDraw> {
-        if !matches!(self.ai_upscaler.download_status(), DownloadStatus::Idle) {
-            return None;
-        }
-        let mpath = ai_upscaler::model_path(model)
-            .filter(|p| ai_upscaler::is_model_installed_at(p))?;
-
-        let geom_sig = (
-            frame_id,
-            (phys_scale * 1000.0).round() as u32,
-            self.viewport.pan.x.round() as i32,
-            self.viewport.pan.y.round() as i32,
-            self.viewport.rotation,
-        );
-        if self.last_ai_geom_sig != Some(geom_sig) {
-            self.last_ai_geom_sig = Some(geom_sig);
-            self.ai_debounce_since = Some(Instant::now());
-        }
-
-        if let Some(vis) =
-            self.viewport
-                .visible_content_rect(content, canvas_rect, allow_upscale, ppp)
-        {
-            let covered = self.ai_upscaler.current_crop().is_some_and(|c| {
-                c.frame_id == frame_id && c.model == model && rect_covers(c.rect, vis)
-            });
-            if !covered {
-                let debounce = Duration::from_millis(180);
-                let elapsed = self
-                    .ai_debounce_since
-                    .map(|s| s.elapsed())
-                    .unwrap_or(debounce);
-                if elapsed >= debounce {
-                    if let Some(crop_rect) = compute_crop_rect(image.width(), image.height(), vis) {
-                        let sig = (frame_id, model, crop_rect);
-                        if self.last_ai_view_sig != Some(sig) {
-                            self.last_ai_view_sig = Some(sig);
-                            self.ai_upscaler.request_crop(
-                                frame_id,
-                                image.clone(),
-                                crop_rect,
-                                model,
-                                mpath,
-                            );
-                        }
-                    }
-                } else {
-                    ctx.request_repaint_after((debounce - elapsed).max(Duration::from_millis(16)));
-                }
-            }
-        }
-
-        self.ai_upscaler
-            .current_crop()
-            .filter(|c| c.frame_id == frame_id && c.model == model)
-            .map(|crop| {
-                let [rx, ry, rw, rh] = crop.rect;
-                let scale_factor = (crop.image.width() as f32 / rw.max(1) as f32).max(1.0);
-                let sub_min = vec2(rx as f32, ry as f32);
-                let sub_max = vec2((rx + rw) as f32, (ry + rh) as f32);
-                let ai_quad = self.viewport.sub_quad(
-                    content,
-                    sub_min,
-                    sub_max,
-                    canvas_rect,
-                    allow_upscale,
-                    ppp,
-                );
-                (
-                    crop.seq,
-                    crop.image.clone(),
-                    ai_quad,
-                    phys_scale / scale_factor,
-                    None,
-                )
-            })
-    }
-
-    fn apply_settings_actions(&mut self, act: SettingsActions, ctx: &egui::Context) {
+    fn apply_settings_actions(&mut self, act: SettingsActions, _ctx: &egui::Context) {
         if act.settings_changed {
-            self.settings.save();
-        }
-        if act.image_ai_changed {
-            if self.settings.upscale_mode != UpscaleMode::Off {
-                self.filter_mode = FilterMode::SharpLanczos;
-            }
-            self.ai_upscaler.clear_cache();
-            self.last_ai_view_sig = None;
-        }
-        if act.video_ai_changed {
             if self.settings.video_enhance_mode != VideoEnhanceMode::Off {
                 self.filter_mode = FilterMode::SharpLanczos;
             }
-            self.video_ai.clear();
-            self.last_video_ai_seq = 0;
+            self.settings.save();
         }
         if act.scrub_changed {
             if let Some(vp) = &self.video_player {
@@ -2287,38 +1816,6 @@ impl FuwApp {
                 }
             }
         }
-        if let Some(m) = act.auto_download_if_missing {
-            self.maybe_auto_download(m, ctx);
-        }
-        if let Some(m) = act.start_download {
-            self.ai_upscaler.start_download(m, ctx);
-        }
-        if act.cancel_download {
-            self.reconstruct_dl_queue.clear();
-            self.ai_upscaler.cancel_download();
-        }
-        if let Some(m) = act.delete_model {
-            if m == AiModelId::FluxImg2Img {
-                self.reconstruct.release_memory();
-            }
-            let _ = self.ai_upscaler.delete_model(m);
-            self.video_ai.clear();
-            self.last_video_ai_seq = 0;
-            self.last_ai_view_sig = None;
-        }
-        if act.release_ai_vram {
-            self.reconstruct.release_memory();
-            self.video_ai.clear();
-            self.ai_upscaler.clear_cache();
-            self.toasts
-                .push(self.lang.t().release_vram_done, ToastKind::Info);
-        }
-        if act.open_models_folder {
-            if let Some(dir) = ai_upscaler::models_dir() {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = Command::new("explorer").arg(&dir).spawn();
-            }
-        }
         if let Some(l) = act.set_language {
             self.set_language(l);
         }
@@ -2329,28 +1826,42 @@ impl eframe::App for FuwApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        if let Some((epath, rx)) = self.early_img_rx.take() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.image_loader.inject_decoded(epath, res);
+                    ctx.request_repaint();
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.early_img_rx = Some((epath, rx));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.early_audio_rx.take() {
+            match rx.try_recv() {
+                Ok(sink) => {
+                    self.audio_sink = sink;
+                    if let (Some(s), Some(vp)) = (&self.audio_sink, &mut self.video_player) {
+                        if !vp.has_audio_output() {
+                            vp.attach_mixer(s.mixer().clone());
+                        }
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.early_audio_rx = Some(rx);
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {}
+            }
+        }
+
         self.poll_scan(&ctx);
         let protect = self
             .current_item()
             .map(|i| i.path.clone())
             .unwrap_or_default();
         self.image_loader.poll(&protect);
-        self.ai_upscaler.poll();
-        self.video_ai.poll();
-        self.reconstruct.poll();
-        self.pump_download_queue(&ctx);
 
-        if let Some((model, measured_ms)) = self.reconstruct.take_calibration() {
-            self.settings.update_ms_per_tile_ema(model, measured_ms);
-            self.settings.save();
-            if self.reconstruct.active().is_some() {
-                self.compare_active = true;
-                self.compare_wipe_mode = true;
-            }
-        }
-        if let Some(err) = self.reconstruct.take_error() {
-            self.toasts.push(err, ToastKind::Error);
-        }
         while let Ok(res) = self.save_png_rx.try_recv() {
             let t = self.lang.t();
             match res {
@@ -2358,7 +1869,7 @@ impl eframe::App for FuwApp {
                     let name = p
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .unwrap_or("reconstructed.png");
+                        .unwrap_or("frame.png");
                     self.toasts
                         .push(format!("{}: {name}", t.saved_png_prefix), ToastKind::Success);
                 }
@@ -2369,6 +1880,9 @@ impl eframe::App for FuwApp {
         }
 
         self.thumbnails.begin_frame();
+        if self.view_mode == ViewMode::Viewer && (!self.show_filmstrip || self.fullscreen) {
+            self.thumbnails.trim_to(0);
+        }
         if let Some(vp) = &mut self.video_player {
             vp.update(&ctx);
             if let Some(info) = &vp.info {
@@ -2390,44 +1904,6 @@ impl eframe::App for FuwApp {
                 vp.first_frame_at(),
                 vp.queue_len(),
             );
-
-            // Pause prewarm after >= 700 ms paused if installed & enabled.
-            if vp.is_playing() {
-                self.paused_since = None;
-                self.last_paused_frame_seq = 0;
-            } else if let Some(frame) = vp.current_frame() {
-                let seq = frame.seq;
-                if self.last_paused_frame_seq != seq {
-                    self.last_paused_frame_seq = seq;
-                    self.reconstruct.restore_for_frame(seq);
-                    self.compare_active = false;
-                }
-                let ps = *self.paused_since.get_or_insert_with(Instant::now);
-                if self.settings.reconstruct_prewarm
-                    && !self.reconstruct.is_busy()
-                    && ps.elapsed() >= Duration::from_millis(700)
-                {
-                    let flux_ready = self
-                        .ai_upscaler
-                        .is_model_installed(reconstruct::RECONSTRUCT_DIFFUSION_MODEL);
-                    let plan = reconstruct::plan_reconstruction(
-                        frame.width,
-                        frame.height,
-                        None,
-                        &self.settings,
-                        flux_ready,
-                    );
-                    if plan.model != AiModelId::FluxImg2Img {
-                        self.reconstruct.maybe_prewarm(plan.model);
-                    }
-                } else if self.settings.reconstruct_prewarm
-                    && ps.elapsed() < Duration::from_millis(700)
-                {
-                    ctx.request_repaint_after(
-                        Duration::from_millis(710).saturating_sub(ps.elapsed()),
-                    );
-                }
-            }
         }
 
         // Update activity tracking for immersive auto-hide.
@@ -2542,8 +2018,6 @@ impl eframe::App for FuwApp {
                 self.video_player.as_ref(),
                 self.filter_mode,
                 &self.settings,
-                self.ai_upscaler.active_backend(),
-                self.video_ai.active_backend(),
                 &empty_exif,
                 exif_info::read_exif,
                 &mut self.exif_cache,
@@ -2699,11 +2173,6 @@ impl eframe::App for FuwApp {
             self.lang,
             &t,
             &mut self.settings,
-            &self.ai_upscaler.download_status(),
-            self.ai_upscaler.active_backend(),
-            self.video_ai.active_backend(),
-            self.video_ai.last_ms(),
-            self.reconstruct.active_backend(),
         );
         self.apply_settings_actions(s_act, &ctx);
 
@@ -2766,9 +2235,6 @@ impl eframe::App for FuwApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.stop_video();
         self.scrub_preview.shutdown();
-        self.reconstruct.shutdown();
-        self.ai_upscaler.shutdown();
-        self.video_ai.shutdown();
         if let (Some(gl), Some(renderer)) = (gl, &self.gl_renderer) {
             renderer.lock().unwrap_or_else(|e| e.into_inner()).destroy(gl);
         }
@@ -2780,9 +2246,6 @@ impl Drop for FuwApp {
     fn drop(&mut self) {
         self.stop_video();
         self.scrub_preview.shutdown();
-        self.reconstruct.shutdown();
-        self.ai_upscaler.shutdown();
-        self.video_ai.shutdown();
         ffmpeg::kill_all();
     }
 }
@@ -2833,4 +2296,71 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     {
         a == b
     }
+}
+
+fn video_frame_to_rgba(frame: &VideoFrame) -> Option<RgbaImage> {
+    let w = frame.width;
+    let h = frame.height;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let npix = (w as usize).checked_mul(h as usize)?;
+    if frame.format == FrameFormat::Rgba {
+        let need = npix.checked_mul(4)?;
+        if frame.data.len() < need {
+            return None;
+        }
+        return RgbaImage::from_raw(w, h, frame.data[..need].to_vec());
+    }
+
+    let cw = match frame.format {
+        FrameFormat::Yuv420p => w.div_ceil(2),
+        FrameFormat::Yuv444p => w,
+        FrameFormat::Rgba => unreachable!(),
+    };
+    let ch = match frame.format {
+        FrameFormat::Yuv420p => h.div_ceil(2),
+        FrameFormat::Yuv444p => h,
+        FrameFormat::Rgba => unreachable!(),
+    };
+    let csize = (cw as usize).checked_mul(ch as usize)?;
+    if frame.data.len() < npix + 2 * csize {
+        return None;
+    }
+
+    let y_plane = &frame.data[..npix];
+    let u_plane = &frame.data[npix..npix + csize];
+    let v_plane = &frame.data[npix + csize..npix + 2 * csize];
+
+    let (y_off, y_scale, c_scale, kr, kb) = match (frame.matrix, frame.range) {
+        (ColorMatrix::Bt601, ColorRange::Limited) => (16.0_f32, 255.0 / 219.0, 255.0 / 224.0, 0.299, 0.114),
+        (ColorMatrix::Bt601, ColorRange::Full) => (0.0, 1.0, 1.0, 0.299, 0.114),
+        (ColorMatrix::Bt709, ColorRange::Limited) => (16.0, 255.0 / 219.0, 255.0 / 224.0, 0.2126, 0.0722),
+        (ColorMatrix::Bt709, ColorRange::Full) => (0.0, 1.0, 1.0, 0.2126, 0.0722),
+        (ColorMatrix::Bt2020, ColorRange::Limited) => (16.0, 255.0 / 219.0, 255.0 / 224.0, 0.2627, 0.0593),
+        (ColorMatrix::Bt2020, ColorRange::Full) => (0.0, 1.0, 1.0, 0.2627, 0.0593),
+    };
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr) * c_scale;
+    let g_u = -2.0 * kb * (1.0 - kb) / kg * c_scale;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg * c_scale;
+    let b_u = 2.0 * (1.0 - kb) * c_scale;
+
+    let mut out = vec![255u8; npix * 4];
+    for py in 0..h as usize {
+        let cy = if frame.format == FrameFormat::Yuv420p { py / 2 } else { py };
+        let row_y = py * w as usize;
+        let row_c = cy * cw as usize;
+        for px in 0..w as usize {
+            let cx = if frame.format == FrameFormat::Yuv420p { px / 2 } else { px };
+            let y = (y_plane[row_y + px] as f32 - y_off) * y_scale;
+            let u = u_plane[row_c + cx] as f32 - 128.0;
+            let v = v_plane[row_c + cx] as f32 - 128.0;
+            let o = (row_y + px) * 4;
+            out[o] = (y + r_v * v).clamp(0.0, 255.0) as u8;
+            out[o + 1] = (y + g_u * u + g_v * v).clamp(0.0, 255.0) as u8;
+            out[o + 2] = (y + b_u * u).clamp(0.0, 255.0) as u8;
+        }
+    }
+    RgbaImage::from_raw(w, h, out)
 }

@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -45,6 +46,32 @@ fn registry() -> &'static Registry {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(&exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn ffmpeg_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| find_on_path("ffmpeg")).as_ref()
+}
+
+pub fn ffprobe_path() -> Option<&'static PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| find_on_path("ffprobe")).as_ref()
+}
+
 /// Creates a silent (no console window) command for `program`.
 pub fn silent_command(program: &str) -> Command {
     silent_command_with(program, ProcessPriority::Normal)
@@ -77,7 +104,23 @@ pub fn ffmpeg() -> Command {
 
 /// `ffmpeg` command with explicit OS process priority.
 pub fn ffmpeg_with(priority: ProcessPriority) -> Command {
-    let mut cmd = silent_command_with("ffmpeg", priority);
+    let mut cmd = match ffmpeg_path() {
+        Some(p) => {
+            #[allow(unused_mut)]
+            let mut c = Command::new(p);
+            #[cfg(windows)]
+            {
+                let flags = match priority {
+                    ProcessPriority::Normal => CREATE_NO_WINDOW,
+                    ProcessPriority::BelowNormal => CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                };
+                c.creation_flags(flags);
+            }
+            c.stdin(Stdio::null());
+            c
+        }
+        None => silent_command_with("ffmpeg", priority),
+    };
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
     cmd
 }
@@ -89,23 +132,28 @@ pub fn ffprobe() -> Command {
 
 /// `ffprobe` command with explicit OS process priority.
 pub fn ffprobe_with(priority: ProcessPriority) -> Command {
-    silent_command_with("ffprobe", priority)
+    match ffprobe_path() {
+        Some(p) => {
+            #[allow(unused_mut)]
+            let mut c = Command::new(p);
+            #[cfg(windows)]
+            {
+                let flags = match priority {
+                    ProcessPriority::Normal => CREATE_NO_WINDOW,
+                    ProcessPriority::BelowNormal => CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                };
+                c.creation_flags(flags);
+            }
+            c.stdin(Stdio::null());
+            c
+        }
+        None => silent_command_with("ffprobe", priority),
+    }
 }
 
-fn check_tool(name: &str) -> bool {
-    silent_command(name)
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// Whether both `ffmpeg` and `ffprobe` are available on `PATH` (cached).
+/// Whether both `ffmpeg` and `ffprobe` executables are resolvable on `PATH` (< 0.2 ms, zero spawns).
 pub fn available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| check_tool("ffmpeg") && check_tool("ffprobe"))
+    ffmpeg_path().is_some() && ffprobe_path().is_some()
 }
 
 /// Non-blocking handle used by the watchdog or UI thread to terminate a running child.

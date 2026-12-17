@@ -26,13 +26,13 @@ use crate::scrub_preview::decode_preview_image;
 use crate::video_player::{parse_probe_json, VideoInfo};
 
 /// Thumbnail edge length in pixels.
-pub const THUMB_SIZE: u32 = 320;
+pub const THUMB_SIZE: u32 = 192;
 /// Soft maximum of cached thumbnail textures.
-pub const THUMB_CACHE_MAX: usize = 300;
+pub const THUMB_CACHE_MAX: usize = 80;
 /// Image decoding worker threads.
-pub const IMAGE_WORKERS: usize = 4;
+pub const IMAGE_WORKERS: usize = 2;
 /// Concurrent `ffmpeg` processes for video thumbnails.
-pub const VIDEO_WORKERS: usize = 2;
+pub const VIDEO_WORKERS: usize = 1;
 /// Queued jobs not re-requested within this many frames are dropped.
 const STALE_FRAMES: u64 = 20;
 
@@ -142,11 +142,14 @@ fn color_image_to_dynamic(ci: ColorImage) -> Option<DynamicImage> {
     RgbImage::from_raw(w, h, rgb).map(DynamicImage::ImageRgb8)
 }
 
-/// Fast raw-`rgb24` video thumbnail + duration extraction via `scrub_preview` builder.
+/// Fast video thumbnail + duration extraction (in-process Media Foundation first, FFmpeg fallback).
 pub fn make_video_thumbnail_with_duration(
     path: &Path,
     size: u32,
 ) -> Result<(ColorImage, Option<f64>), String> {
+    if let Some((ci, dur)) = crate::mf_scrub::mf_decode_thumbnail(path, size) {
+        return Ok((ci, dur));
+    }
     if !ffmpeg::available() {
         return Err("FFmpeg unavailable".into());
     }
@@ -201,11 +204,14 @@ struct Entry {
     last_used: u64,
 }
 
-/// Thumbnail manager owned by the UI thread.
+/// Thumbnail manager owned by the UI thread with lazy worker creation.
 pub struct ThumbnailManager {
+    ctx: egui::Context,
     image_queue: Arc<JobQueue>,
     video_queue: Arc<JobQueue>,
+    tx: Sender<ThumbResult>,
     rx: Receiver<ThumbResult>,
+    workers_started: bool,
     cache: HashMap<PathBuf, Entry>,
     durations: HashMap<PathBuf, f64>,
     pending: HashSet<PathBuf>,
@@ -278,12 +284,13 @@ impl ThumbnailManager {
         let image_queue = Arc::new(JobQueue::default());
         let video_queue = Arc::new(JobQueue::default());
         let (tx, rx) = unbounded();
-        spawn_workers("img", IMAGE_WORKERS, &image_queue, &tx, ctx, MediaKind::Image);
-        spawn_workers("vid", VIDEO_WORKERS, &video_queue, &tx, ctx, MediaKind::Video);
         Self {
+            ctx: ctx.clone(),
             image_queue,
             video_queue,
+            tx,
             rx,
+            workers_started: false,
             cache: HashMap::new(),
             durations: HashMap::new(),
             pending: HashSet::new(),
@@ -291,6 +298,15 @@ impl ThumbnailManager {
             frame: 0,
             video_enabled,
         }
+    }
+
+    fn ensure_workers_started(&mut self) {
+        if self.workers_started {
+            return;
+        }
+        self.workers_started = true;
+        spawn_workers("img", IMAGE_WORKERS, &self.image_queue, &self.tx, &self.ctx, MediaKind::Image);
+        spawn_workers("vid", VIDEO_WORKERS, &self.video_queue, &self.tx, &self.ctx, MediaKind::Video);
     }
 
     /// Call once at the start of every UI frame.
@@ -327,8 +343,13 @@ impl ThumbnailManager {
         self.evict();
     }
 
-    fn evict(&mut self) {
-        if self.cache.len() <= THUMB_CACHE_MAX {
+    /// Trims cached GPU thumbnail textures down to at most `max_items` LRU entries.
+    pub fn trim_to(&mut self, max_items: usize) {
+        if max_items == 0 {
+            self.cache.clear();
+            return;
+        }
+        if self.cache.len() <= max_items {
             return;
         }
         let mut entries: Vec<(u64, PathBuf)> = self
@@ -338,10 +359,14 @@ impl ThumbnailManager {
             .map(|(p, e)| (e.last_used, p.clone()))
             .collect();
         entries.sort_by_key(|(t, _)| *t);
-        let excess = self.cache.len() - THUMB_CACHE_MAX;
+        let excess = self.cache.len() - max_items;
         for (_, p) in entries.into_iter().take(excess) {
             self.cache.remove(&p);
         }
+    }
+
+    fn evict(&mut self) {
+        self.trim_to(THUMB_CACHE_MAX);
     }
 
     /// Returns the thumbnail if ready; otherwise schedules it (visible items only).
@@ -353,6 +378,7 @@ impl ThumbnailManager {
         if self.pending.contains(&item.path) || self.failed.contains(&item.path) {
             return None;
         }
+        self.ensure_workers_started();
         let job = Job {
             path: item.path.clone(),
             stamp: self.frame,

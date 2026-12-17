@@ -92,57 +92,49 @@ pub fn classify(path: &Path) -> Option<MediaKind> {
     }
 }
 
-/// Natural ("human") alphanumeric comparison: digit runs are compared by
-/// numeric value, everything else case-insensitively. `img2 < img10`.
+/// Natural ("human") alphanumeric comparison without per-call heap allocations:
+/// digit runs are compared by numeric value, everything else case-insensitively. `img2 < img10`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
+    let ba = a.as_bytes();
+    let bb = b.as_bytes();
     let (mut i, mut j) = (0usize, 0usize);
 
-    while i < a_chars.len() && j < b_chars.len() {
-        let ca = a_chars[i];
-        let cb = b_chars[j];
-        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+    while i < ba.len() && j < bb.len() {
+        if ba[i].is_ascii_digit() && bb[j].is_ascii_digit() {
             let si = i;
-            while i < a_chars.len() && a_chars[i].is_ascii_digit() {
+            while i < ba.len() && ba[i].is_ascii_digit() {
                 i += 1;
             }
             let sj = j;
-            while j < b_chars.len() && b_chars[j].is_ascii_digit() {
+            while j < bb.len() && bb[j].is_ascii_digit() {
                 j += 1;
             }
-            let ra = &a_chars[si..i];
-            let rb = &b_chars[sj..j];
-            // Strip leading zeros for the numeric comparison.
-            let ta: &[char] = {
-                let k = ra.iter().position(|c| *c != '0').unwrap_or(ra.len());
-                &ra[k..]
-            };
-            let tb: &[char] = {
-                let k = rb.iter().position(|c| *c != '0').unwrap_or(rb.len());
-                &rb[k..]
-            };
+            let ra = &ba[si..i];
+            let rb = &bb[sj..j];
+            let ta = &ra[ra.iter().position(|&c| c != b'0').unwrap_or(ra.len())..];
+            let tb = &rb[rb.iter().position(|&c| c != b'0').unwrap_or(rb.len())..];
             let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
             if ord != Ordering::Equal {
                 return ord;
             }
-            // Same value: fewer leading zeros first ("1" < "01").
             let ord = ra.len().cmp(&rb.len());
             if ord != Ordering::Equal {
                 return ord;
             }
         } else {
-            let la = ca.to_lowercase().next().unwrap_or(ca);
-            let lb = cb.to_lowercase().next().unwrap_or(cb);
-            if la != lb {
-                return la.cmp(&lb);
+            let ca = a[i..].chars().next().expect("valid utf8");
+            let cb = b[j..].chars().next().expect("valid utf8");
+            i += ca.len_utf8();
+            j += cb.len_utf8();
+            let ord = ca.to_lowercase().cmp(cb.to_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
             }
-            i += 1;
-            j += 1;
         }
     }
-    (a_chars.len() - i)
-        .cmp(&(b_chars.len() - j))
+
+    (i < ba.len())
+        .cmp(&(j < bb.len()))
         // Deterministic tie-breaker for strings differing only by case.
         .then_with(|| a.cmp(b))
 }
@@ -240,14 +232,44 @@ pub fn filter_indices(items: &[MediaItem], filter: Filter, query: &str) -> Vec<u
         .collect()
 }
 
+fn item_from_parts(
+    path: PathBuf,
+    is_file: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+) -> Option<MediaItem> {
+    if !is_file {
+        return None;
+    }
+    let kind = classify(&path)?;
+    Some(MediaItem {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        ext: extension_lower(&path).unwrap_or_default(),
+        path,
+        kind,
+        size,
+        modified,
+    })
+}
+
 /// Synchronously scans a folder for supported media files (unsorted).
 pub fn scan_folder(dir: &Path, recursive: bool) -> Vec<MediaItem> {
     let mut out = Vec::new();
     if recursive {
         for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                if let Some(item) = MediaItem::from_path(entry.path()) {
-                    out.push(item);
+            if entry.file_type().is_file() && classify(entry.path()).is_some() {
+                if let Ok(meta) = entry.metadata() {
+                    if let Some(item) = item_from_parts(
+                        entry.into_path(),
+                        meta.is_file(),
+                        meta.len(),
+                        meta.modified().ok(),
+                    ) {
+                        out.push(item);
+                    }
                 }
             }
         }
@@ -262,8 +284,12 @@ pub fn scan_folder(dir: &Path, recursive: bool) -> Vec<MediaItem> {
                     continue;
                 }
             }
-            if let Some(item) = MediaItem::from_path(&p) {
-                out.push(item);
+            if let Ok(meta) = entry.metadata() {
+                if let Some(item) =
+                    item_from_parts(p, meta.is_file(), meta.len(), meta.modified().ok())
+                {
+                    out.push(item);
+                }
             }
         }
     }
@@ -330,6 +356,23 @@ pub fn format_time(secs: f64) -> String {
     }
 }
 
+/// Formats seconds with millisecond precision (`h:mm:ss.mmm` / `m:ss.mmm`).
+pub fn format_time_ms(secs: f64) -> String {
+    let total_ms = if secs.is_finite() && secs > 0.0 {
+        (secs * 1000.0).round() as u64
+    } else {
+        0
+    };
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let (h, m, s) = (total_s / 3600, (total_s / 60) % 60, total_s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{ms:03}")
+    } else {
+        format!("{m}:{s:02}.{ms:03}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +409,8 @@ mod tests {
         assert_eq!(format_size(2048), "2.0 KB");
         assert_eq!(format_time(65.0), "1:05");
         assert_eq!(format_time(3725.0), "1:02:05");
+        assert_eq!(format_time_ms(0.0), "0:00.000");
+        assert_eq!(format_time_ms(14.32), "0:14.320");
+        assert_eq!(format_time_ms(3912.04), "1:05:12.040");
     }
 }

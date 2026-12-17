@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::i18n::Texts;
-use crate::media::format_time;
+use crate::media::format_time_ms;
 use crate::scrub_preview::{preview_dims, PreviewFrame, PreviewTier};
 use crate::theme;
 
@@ -308,8 +308,8 @@ pub fn render_scrub_preview_card(
                             .circle_filled(pos2(img_rect.right() - 8.0, img_rect.top() + 8.0), 3.0, dot_c);
                     }
 
-                    // Overlapping dark monospace timecode pill at bottom center.
-                    let tc_str = format_time(target_t);
+                    // Overlapping dark monospace timecode pill at bottom center (ms precision).
+                    let tc_str = format_time_ms(target_t);
                     let tc_galley = ui.painter().layout_no_wrap(
                         tc_str,
                         theme::font_mono(12.0),

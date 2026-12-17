@@ -53,8 +53,9 @@ function Install-FileSafe([string]$Src, [string]$Dst) {
 
 Install-FileSafe $SourceExe $installExe
 $sourceDir = Split-Path -Parent $SourceExe
-foreach ($dll in (Get-ChildItem -LiteralPath $sourceDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)) {
-    Install-FileSafe $dll.FullName (Join-Path $installDir $dll.Name)
+$staleDml = Join-Path $installDir "DirectML.dll"
+if (Test-Path -LiteralPath $staleDml) {
+    Remove-Item -LiteralPath $staleDml -Force -ErrorAction SilentlyContinue
 }
 $uninstallScriptSrc = Join-Path $PSScriptRoot "unregister-windows-default.ps1"
 $uninstallScriptDst = Join-Path $installDir "unregister-windows-default.ps1"

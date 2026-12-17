@@ -135,6 +135,39 @@ impl Drop for ChildJob {
     }
 }
 
+/// Returns `(working_set_mb, private_bytes_mb)` for the current process on Windows.
+pub fn process_memory_mb() -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        unsafe {
+            let mut pmc: PROCESS_MEMORY_COUNTERS_EX = core::mem::zeroed();
+            pmc.cb = core::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            let ok = K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                pmc.cb,
+            );
+            if ok == 0 {
+                return None;
+            }
+            const MIB: f32 = 1024.0 * 1024.0;
+            Some((
+                pmc.WorkingSetSize as f32 / MIB,
+                pmc.PrivateUsage as f32 / MIB,
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Assigns the current process to an anonymous Windows Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Every descendant child (`ffmpeg`, `ffprobe`,
 /// `curl.exe`) inherits this job so even a crash or Task Manager kill reaps all children.
@@ -253,5 +286,14 @@ mod tests {
         let job = ChildJob::new_kill_on_close();
         assert!(job.is_some());
         drop(job);
+    }
+
+    #[test]
+    fn process_memory_reports_nonzero() {
+        #[cfg(windows)]
+        {
+            let (ws, priv_mb) = process_memory_mb().expect("memory info available on Windows");
+            assert!(ws > 0.1 && priv_mb > 0.1, "ws={ws}, priv={priv_mb}");
+        }
     }
 }

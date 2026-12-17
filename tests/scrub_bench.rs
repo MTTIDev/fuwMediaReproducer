@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use fuw_media_reproducer::ffmpeg::{self, ProcessPriority};
+use fuw_media_reproducer::mf_scrub::{MfScrubDecoder, MfThreadGuard};
 use fuw_media_reproducer::scrub_preview::{
     bit_reverse_order, decode_preview_image, probe_keyframe_pts_batch, ScrubPreviewManager,
 };
@@ -135,7 +136,46 @@ fn bench_clip(label: &str, path: &Path, check_p95_limit_ms: Option<f32>) {
     }
     let e_p50 = percentile_ms(&mut exact_ms, 50, 100);
     let e_p95 = percentile_ms(&mut exact_ms, 95, 100);
-    eprintln!("  Tier-2 Exact (6 seeks): p50={e_p50:.1} ms, p95={e_p95:.1} ms");
+    eprintln!("  FFmpeg Tier-2 Exact (6 seeks): p50={e_p50:.1} ms, p95={e_p95:.1} ms");
+
+    // Measure in-process Windows Media Foundation latency (when SDR).
+    #[cfg(windows)]
+    if !info.is_hdr {
+        if let Ok(_mf_guard) = MfThreadGuard::new() {
+            let t_open = Instant::now();
+            match MfScrubDecoder::open(path) {
+                Ok(mut mf) => {
+                    let open_ms = t_open.elapsed().as_secs_f32() * 1000.0;
+                    let mut mf_t1 = Vec::with_capacity(30);
+                    for i in 0..30usize {
+                        let frac = ((i * 37 + 13) % 100) as f64 / 100.0;
+                        let t = frac * (info.duration - 0.5).max(0.1);
+                        let ts = Instant::now();
+                        if mf.decode_at(t, 240, false, &|| false).is_ok() {
+                            mf_t1.push(ts.elapsed().as_secs_f32() * 1000.0);
+                        }
+                    }
+                    let mf_p50 = percentile_ms(&mut mf_t1, 50, 100);
+                    let mf_p95 = percentile_ms(&mut mf_t1, 95, 100);
+                    let mut mf_t2 = Vec::with_capacity(6);
+                    for i in 0..6usize {
+                        let t = ((i as f64 + 0.5) / 6.0) * (info.duration - 0.5).max(0.1);
+                        let ts = Instant::now();
+                        if mf.decode_at(t, 240, true, &|| false).is_ok() {
+                            mf_t2.push(ts.elapsed().as_secs_f32() * 1000.0);
+                        }
+                    }
+                    let mf_e50 = percentile_ms(&mut mf_t2, 50, 100);
+                    let mf_e95 = percentile_ms(&mut mf_t2, 95, 100);
+                    eprintln!(
+                        "  MF In-Process (open={open_ms:.1} ms): T1 n={} p50={mf_p50:.1} ms p95={mf_p95:.1} ms | T2 p50={mf_e50:.1} ms p95={mf_e95:.1} ms",
+                        mf_t1.len()
+                    );
+                }
+                Err(e) => eprintln!("  MF open skipped/fallback ({e})"),
+            }
+        }
+    }
 
     // Measure live ScrubPreviewManager Tier 0 storyboard 32-anchor coverage speed.
     let ctx = egui::Context::default();
@@ -164,7 +204,8 @@ fn bench_clip(label: &str, path: &Path, check_p95_limit_ms: Option<f32>) {
     }
     let st = mgr.stats();
     eprintln!(
-        "  Tier-0 Storyboard: {}/{} anchors filled in {:.2} s (32-anchor ready: {:?} ms, unindexed={})",
+        "  Tier-0 Storyboard [{}]: {}/{} anchors filled in {:.2} s (32-anchor ready: {:?} ms, unindexed={})",
+        st.engine,
         st.storyboard_ready,
         st.storyboard_total,
         t_sb.elapsed().as_secs_f32(),

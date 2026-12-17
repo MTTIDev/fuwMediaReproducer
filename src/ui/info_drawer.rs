@@ -10,7 +10,7 @@ use crate::gl_renderer::FilterMode;
 use crate::i18n::{Language, Texts};
 use crate::image_loader::LoadedImage;
 use crate::media::{format_size, format_time, MediaItem};
-use crate::settings::{AppSettings, UpscaleMode, VideoEnhanceMode};
+use crate::settings::{AppSettings, VideoEnhanceMode};
 use crate::theme::{self, Icon};
 use crate::ui::widgets::{icon_button, middle_ellipsis, mono_badge};
 use crate::video_player::VideoPlayer;
@@ -36,8 +36,6 @@ pub fn render_info_drawer(
     video_player: Option<&VideoPlayer>,
     filter_mode: FilterMode,
     settings: &AppSettings,
-    ai_backend: Option<&'static str>,
-    video_ai_backend: Option<&'static str>,
     exif_fields: &[(ExifField, String)],
     on_open_exif: impl FnOnce(&Path) -> Vec<(ExifField, String)>,
     exif_cache: &mut Option<(std::path::PathBuf, Vec<(ExifField, String)>)>,
@@ -173,19 +171,7 @@ pub fn render_info_drawer(
                                 let pipe = if filter_mode == FilterMode::PixelNearest {
                                     filter_mode.description(lang).to_string()
                                 } else {
-                                    match settings.upscale_mode {
-                                        UpscaleMode::Off => t.info_upscale_off.to_string(),
-                                        UpscaleMode::GpuSmart => format!(
-                                            "{} ({}%)",
-                                            t.option_gpu_label,
-                                            (settings.gpu_sharpness * 100.0).round() as u32
-                                        ),
-                                        UpscaleMode::AiSuperRes => format!(
-                                            "{} ({})",
-                                            t.ai_model_name(settings.ai_model),
-                                            ai_backend.unwrap_or(t.backend_not_loaded)
-                                        ),
-                                    }
+                                    t.info_native_gl.to_string()
                                 };
                                 kv(ui, t.info_gpu_scaling, &pipe, false);
                                 if img.is_animated() {
@@ -194,7 +180,7 @@ pub fn render_info_drawer(
                                         t.info_animation,
                                         &format!(
                                             "{} {} ({:.1}s)",
-                                            img.frames.len(),
+                                            img.frame_ids.len(),
                                             t.frames_word,
                                             img.total_duration.as_secs_f64()
                                         ),
@@ -241,11 +227,6 @@ pub fn render_info_drawer(
                                             "{} ({}%)",
                                             t.video_badge_gpu,
                                             (settings.video_restore_strength * 100.0).round() as u32
-                                        ),
-                                        VideoEnhanceMode::AiRealtime => format!(
-                                            "{} ({})",
-                                            t.ai_model_name(settings.video_ai_model),
-                                            video_ai_backend.unwrap_or(t.backend_not_loaded)
                                         ),
                                     }
                                 };

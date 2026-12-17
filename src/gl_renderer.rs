@@ -4,10 +4,10 @@
 //! - Exact bit-for-bit 1:1 `texelFetch` at 100% physical zoom (with pixel-grid snapping)
 //! - Linear-light Lanczos-2 mipmap pyramid generation via offscreen FBO
 //! - Linear-light Lanczos-3 downscaling with anti-ringing
-//! - Two-pass linear-light AMD FSR 1.0 (EASU + perceptual RCAS) smart upscaling
-//! - Dedicated AI 4x overlay layer with supersampled presentation
+//! - Two-pass linear-light AMD FSR 1.0 (EASU + perceptual RCAS) for GPU video enhancement
 //! - GPU YUV420p / YUV444p -> sRGB conversion with 4x4 Catmull-Rom chroma upsampling
 //!   and exact BT.601 / BT.709 / BT.2020 matrices and TV/Full range handling.
+//! - Lazy GLSL program compilation: compiles only `present_prog` at startup.
 
 use eframe::egui::{self, Pos2};
 use eframe::glow::{self, HasContext};
@@ -34,8 +34,8 @@ impl FilterMode {
 
     pub fn description(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (FilterMode::SharpLanczos, Language::En) => "Linear Lanczos-3 + FSR EASU/RCAS",
-            (FilterMode::SharpLanczos, Language::Es) => "Lanczos-3 + FSR EASU/RCAS lineal",
+            (FilterMode::SharpLanczos, Language::En) => "Linear Lanczos-3 / Bicubic",
+            (FilterMode::SharpLanczos, Language::Es) => "Lanczos-3 / Bicúbico lineal",
             (FilterMode::PixelNearest, Language::En) => "Exact pixels (nearest neighbor)",
             (FilterMode::PixelNearest, Language::Es) => "Píxeles exactos (vecino más cercano)",
         }
@@ -812,6 +812,52 @@ struct VideoSlot {
     allocated_yuv: bool,
 }
 
+struct MipShader {
+    prog: ShaderProgram,
+    u_src: Option<glow::UniformLocation>,
+    u_src_level: Option<glow::UniformLocation>,
+    u_src_size: Option<glow::UniformLocation>,
+    u_dst_size: Option<glow::UniformLocation>,
+}
+
+struct YuvShader {
+    prog: ShaderProgram,
+    u_y: Option<glow::UniformLocation>,
+    u_u: Option<glow::UniformLocation>,
+    u_v: Option<glow::UniformLocation>,
+    u_luma_size: Option<glow::UniformLocation>,
+    u_chroma_size: Option<glow::UniformLocation>,
+    u_is_420: Option<glow::UniformLocation>,
+    u_matrix: Option<glow::UniformLocation>,
+    u_full_range: Option<glow::UniformLocation>,
+}
+
+struct EasuShader {
+    prog: ShaderProgram,
+    u_quad: Option<glow::UniformLocation>,
+    u_tex: Option<glow::UniformLocation>,
+    u_tex_size: Option<glow::UniformLocation>,
+    u_bg_linear: Option<glow::UniformLocation>,
+    u_clip_origin: Option<glow::UniformLocation>,
+}
+
+struct RcasShader {
+    prog: ShaderProgram,
+    u_quad: Option<glow::UniformLocation>,
+    u_upscaled: Option<glow::UniformLocation>,
+    u_clip_size: Option<glow::UniformLocation>,
+    u_clip_origin: Option<glow::UniformLocation>,
+    u_phys_scale: Option<glow::UniformLocation>,
+    u_sharpness: Option<glow::UniformLocation>,
+}
+
+struct RestoreShader {
+    prog: ShaderProgram,
+    u_src: Option<glow::UniformLocation>,
+    u_size: Option<glow::UniformLocation>,
+    u_strength: Option<glow::UniformLocation>,
+}
+
 pub struct MediaGlRenderer {
     max_texture_side: u32,
     vao: glow::VertexArray,
@@ -826,50 +872,20 @@ pub struct MediaGlRenderer {
     u_filter_mode: Option<glow::UniformLocation>,
     u_bg_linear: Option<glow::UniformLocation>,
 
-    mip_prog: ShaderProgram,
-    u_mip_src: Option<glow::UniformLocation>,
-    u_mip_src_level: Option<glow::UniformLocation>,
-    u_mip_src_size: Option<glow::UniformLocation>,
-    u_mip_dst_size: Option<glow::UniformLocation>,
-
-    yuv_prog: ShaderProgram,
-    u_yuv_y: Option<glow::UniformLocation>,
-    u_yuv_u: Option<glow::UniformLocation>,
-    u_yuv_v: Option<glow::UniformLocation>,
-    u_yuv_luma_size: Option<glow::UniformLocation>,
-    u_yuv_chroma_size: Option<glow::UniformLocation>,
-    u_yuv_is_420: Option<glow::UniformLocation>,
-    u_yuv_matrix: Option<glow::UniformLocation>,
-    u_yuv_full_range: Option<glow::UniformLocation>,
-
-    easu_prog: ShaderProgram,
-    u_easu_quad: Option<glow::UniformLocation>,
-    u_easu_tex: Option<glow::UniformLocation>,
-    u_easu_tex_size: Option<glow::UniformLocation>,
-    u_easu_bg_linear: Option<glow::UniformLocation>,
-    u_easu_clip_origin: Option<glow::UniformLocation>,
-
-    rcas_prog: ShaderProgram,
-    u_rcas_quad: Option<glow::UniformLocation>,
-    u_rcas_upscaled: Option<glow::UniformLocation>,
-    u_rcas_clip_size: Option<glow::UniformLocation>,
-    u_rcas_clip_origin: Option<glow::UniformLocation>,
-    u_rcas_phys_scale: Option<glow::UniformLocation>,
-    u_rcas_sharpness: Option<glow::UniformLocation>,
-
-    video_restore_prog: ShaderProgram,
-    u_vr_src: Option<glow::UniformLocation>,
-    u_vr_size: Option<glow::UniformLocation>,
-    u_vr_strength: Option<glow::UniformLocation>,
+    mip_shader: Option<MipShader>,
+    yuv_shader: Option<YuvShader>,
+    easu_shader: Option<EasuShader>,
+    rcas_shader: Option<RcasShader>,
+    restore_shader: Option<RestoreShader>,
 
     upscale_tex: Option<(glow::Texture, i32, i32)>,
     image_slot: Option<ImageSlot>,
-    ai_slot: Option<ImageSlot>,
     video_slot: Option<VideoSlot>,
     destroyed: bool,
 }
 
 impl MediaGlRenderer {
+    /// Initializes VAO, FBO, and ONLY `present_prog`; secondary programs compile lazily.
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let max_side = (gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) as u32).clamp(2048, 16384);
@@ -877,13 +893,6 @@ impl MediaGlRenderer {
             let fbo = gl.create_framebuffer().map_err(|e| format!("create_fbo: {e}"))?;
 
             let present_prog = ShaderProgram::new(gl, QUAD_VERT, &present_frag_src())?;
-            let mip_prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &mip_frag_src())?;
-            let yuv_prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &yuv_frag_src())?;
-            let easu_prog = ShaderProgram::new(gl, QUAD_VERT, &easu_frag_src())?;
-            let rcas_prog = ShaderProgram::new(gl, QUAD_VERT, &rcas_frag_src())?;
-            let video_restore_prog =
-                ShaderProgram::new(gl, FULLSCREEN_VERT, video_restore_frag_src())?;
-
             let u_quad = gl.get_uniform_location(present_prog.program, "u_quad");
             let u_tex = gl.get_uniform_location(present_prog.program, "u_tex");
             let u_tex_size = gl.get_uniform_location(present_prog.program, "u_tex_size");
@@ -891,37 +900,6 @@ impl MediaGlRenderer {
             let u_max_lod = gl.get_uniform_location(present_prog.program, "u_max_lod");
             let u_filter_mode = gl.get_uniform_location(present_prog.program, "u_filter_mode");
             let u_bg_linear = gl.get_uniform_location(present_prog.program, "u_bg_linear");
-
-            let u_mip_src = gl.get_uniform_location(mip_prog.program, "u_src");
-            let u_mip_src_level = gl.get_uniform_location(mip_prog.program, "u_src_level");
-            let u_mip_src_size = gl.get_uniform_location(mip_prog.program, "u_src_size");
-            let u_mip_dst_size = gl.get_uniform_location(mip_prog.program, "u_dst_size");
-
-            let u_yuv_y = gl.get_uniform_location(yuv_prog.program, "u_tex_y");
-            let u_yuv_u = gl.get_uniform_location(yuv_prog.program, "u_tex_u");
-            let u_yuv_v = gl.get_uniform_location(yuv_prog.program, "u_tex_v");
-            let u_yuv_luma_size = gl.get_uniform_location(yuv_prog.program, "u_luma_size");
-            let u_yuv_chroma_size = gl.get_uniform_location(yuv_prog.program, "u_chroma_size");
-            let u_yuv_is_420 = gl.get_uniform_location(yuv_prog.program, "u_is_420");
-            let u_yuv_matrix = gl.get_uniform_location(yuv_prog.program, "u_matrix");
-            let u_yuv_full_range = gl.get_uniform_location(yuv_prog.program, "u_full_range");
-
-            let u_easu_quad = gl.get_uniform_location(easu_prog.program, "u_quad");
-            let u_easu_tex = gl.get_uniform_location(easu_prog.program, "u_tex");
-            let u_easu_tex_size = gl.get_uniform_location(easu_prog.program, "u_tex_size");
-            let u_easu_bg_linear = gl.get_uniform_location(easu_prog.program, "u_bg_linear");
-            let u_easu_clip_origin = gl.get_uniform_location(easu_prog.program, "u_clip_origin");
-
-            let u_rcas_quad = gl.get_uniform_location(rcas_prog.program, "u_quad");
-            let u_rcas_upscaled = gl.get_uniform_location(rcas_prog.program, "u_upscaled");
-            let u_rcas_clip_size = gl.get_uniform_location(rcas_prog.program, "u_clip_size");
-            let u_rcas_clip_origin = gl.get_uniform_location(rcas_prog.program, "u_clip_origin");
-            let u_rcas_phys_scale = gl.get_uniform_location(rcas_prog.program, "u_phys_scale");
-            let u_rcas_sharpness = gl.get_uniform_location(rcas_prog.program, "u_sharpness");
-
-            let u_vr_src = gl.get_uniform_location(video_restore_prog.program, "u_src");
-            let u_vr_size = gl.get_uniform_location(video_restore_prog.program, "u_size");
-            let u_vr_strength = gl.get_uniform_location(video_restore_prog.program, "u_strength");
 
             Ok(Self {
                 max_texture_side: max_side,
@@ -935,40 +913,13 @@ impl MediaGlRenderer {
                 u_max_lod,
                 u_filter_mode,
                 u_bg_linear,
-                mip_prog,
-                u_mip_src,
-                u_mip_src_level,
-                u_mip_src_size,
-                u_mip_dst_size,
-                yuv_prog,
-                u_yuv_y,
-                u_yuv_u,
-                u_yuv_v,
-                u_yuv_luma_size,
-                u_yuv_chroma_size,
-                u_yuv_is_420,
-                u_yuv_matrix,
-                u_yuv_full_range,
-                easu_prog,
-                u_easu_quad,
-                u_easu_tex,
-                u_easu_tex_size,
-                u_easu_bg_linear,
-                u_easu_clip_origin,
-                rcas_prog,
-                u_rcas_quad,
-                u_rcas_upscaled,
-                u_rcas_clip_size,
-                u_rcas_clip_origin,
-                u_rcas_phys_scale,
-                u_rcas_sharpness,
-                video_restore_prog,
-                u_vr_src,
-                u_vr_size,
-                u_vr_strength,
+                mip_shader: None,
+                yuv_shader: None,
+                easu_shader: None,
+                rcas_shader: None,
+                restore_shader: None,
                 upscale_tex: None,
                 image_slot: None,
-                ai_slot: None,
                 video_slot: None,
                 destroyed: false,
             })
@@ -979,8 +930,107 @@ impl MediaGlRenderer {
         self.max_texture_side
     }
 
+    pub fn uploaded_image_frame_id(&self) -> Option<u64> {
+        self.image_slot.as_ref().map(|s| s.frame_id)
+    }
+
+    pub fn release_image_slot(&mut self, gl: &glow::Context) {
+        if let Some(s) = self.image_slot.take() {
+            unsafe { gl.delete_texture(s.tex) };
+        }
+    }
+
+    pub fn release_video_slot(&mut self, gl: &glow::Context) {
+        if let Some((t, _, _)) = self.upscale_tex.take() {
+            unsafe { gl.delete_texture(t) };
+        }
+        if let Some(s) = self.video_slot.take() {
+            unsafe {
+                gl.delete_texture(s.tex_rgba);
+                gl.delete_texture(s.tex_enhanced);
+                gl.delete_texture(s.tex_y);
+                gl.delete_texture(s.tex_u);
+                gl.delete_texture(s.tex_v);
+            }
+        }
+    }
+
+    unsafe fn ensure_mip_shader(&mut self, gl: &glow::Context) -> Option<&MipShader> {
+        if self.mip_shader.is_none() {
+            let prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &mip_frag_src()).ok()?;
+            self.mip_shader = Some(MipShader {
+                u_src: gl.get_uniform_location(prog.program, "u_src"),
+                u_src_level: gl.get_uniform_location(prog.program, "u_src_level"),
+                u_src_size: gl.get_uniform_location(prog.program, "u_src_size"),
+                u_dst_size: gl.get_uniform_location(prog.program, "u_dst_size"),
+                prog,
+            });
+        }
+        self.mip_shader.as_ref()
+    }
+
+    unsafe fn ensure_yuv_shader(&mut self, gl: &glow::Context) -> Option<&YuvShader> {
+        if self.yuv_shader.is_none() {
+            let prog = ShaderProgram::new(gl, FULLSCREEN_VERT, &yuv_frag_src()).ok()?;
+            self.yuv_shader = Some(YuvShader {
+                u_y: gl.get_uniform_location(prog.program, "u_tex_y"),
+                u_u: gl.get_uniform_location(prog.program, "u_tex_u"),
+                u_v: gl.get_uniform_location(prog.program, "u_tex_v"),
+                u_luma_size: gl.get_uniform_location(prog.program, "u_luma_size"),
+                u_chroma_size: gl.get_uniform_location(prog.program, "u_chroma_size"),
+                u_is_420: gl.get_uniform_location(prog.program, "u_is_420"),
+                u_matrix: gl.get_uniform_location(prog.program, "u_matrix"),
+                u_full_range: gl.get_uniform_location(prog.program, "u_full_range"),
+                prog,
+            });
+        }
+        self.yuv_shader.as_ref()
+    }
+
+    unsafe fn ensure_restore_shader(&mut self, gl: &glow::Context) -> Option<&RestoreShader> {
+        if self.restore_shader.is_none() {
+            let prog = ShaderProgram::new(gl, FULLSCREEN_VERT, video_restore_frag_src()).ok()?;
+            self.restore_shader = Some(RestoreShader {
+                u_src: gl.get_uniform_location(prog.program, "u_src"),
+                u_size: gl.get_uniform_location(prog.program, "u_size"),
+                u_strength: gl.get_uniform_location(prog.program, "u_strength"),
+                prog,
+            });
+        }
+        self.restore_shader.as_ref()
+    }
+
+    unsafe fn ensure_easu_rcas_shaders(&mut self, gl: &glow::Context) -> bool {
+        if self.easu_shader.is_none() {
+            if let Ok(prog) = ShaderProgram::new(gl, QUAD_VERT, &easu_frag_src()) {
+                self.easu_shader = Some(EasuShader {
+                    u_quad: gl.get_uniform_location(prog.program, "u_quad"),
+                    u_tex: gl.get_uniform_location(prog.program, "u_tex"),
+                    u_tex_size: gl.get_uniform_location(prog.program, "u_tex_size"),
+                    u_bg_linear: gl.get_uniform_location(prog.program, "u_bg_linear"),
+                    u_clip_origin: gl.get_uniform_location(prog.program, "u_clip_origin"),
+                    prog,
+                });
+            }
+        }
+        if self.rcas_shader.is_none() {
+            if let Ok(prog) = ShaderProgram::new(gl, QUAD_VERT, &rcas_frag_src()) {
+                self.rcas_shader = Some(RcasShader {
+                    u_quad: gl.get_uniform_location(prog.program, "u_quad"),
+                    u_upscaled: gl.get_uniform_location(prog.program, "u_upscaled"),
+                    u_clip_size: gl.get_uniform_location(prog.program, "u_clip_size"),
+                    u_clip_origin: gl.get_uniform_location(prog.program, "u_clip_origin"),
+                    u_phys_scale: gl.get_uniform_location(prog.program, "u_phys_scale"),
+                    u_sharpness: gl.get_uniform_location(prog.program, "u_sharpness"),
+                    prog,
+                });
+            }
+        }
+        self.easu_shader.is_some() && self.rcas_shader.is_some()
+    }
+
     unsafe fn upload_into_slot(
-        &self,
+        &mut self,
         gl: &glow::Context,
         slot_opt: &mut Option<ImageSlot>,
         id: u64,
@@ -1013,7 +1063,8 @@ impl MediaGlRenderer {
         slot_opt.as_ref().map(|s| (s.tex, s.w, s.h, s.max_lod))
     }
 
-    /// Draws an image frame onto the viewport using the custom OpenGL 3.3 pipeline.
+    /// Draws an image frame onto the viewport using native OpenGL 3.3 presentation.
+    /// When `frame_id` is already resident on GPU, draws directly without CPU pixels (`img: None`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_image(
         &mut self,
@@ -1022,107 +1073,37 @@ impl MediaGlRenderer {
         quad: [Pos2; 4],
         phys_scale: f32,
         filter: FilterMode,
-        enable_fsr: bool,
-        sharpness: f32,
         bg_linear: [f32; 3],
         frame_id: u64,
-        img: &RgbaImage,
+        img: Option<&RgbaImage>,
     ) {
         if self.destroyed {
             return;
         }
-        let w = img.width().min(self.max_texture_side);
-        let h = img.height().min(self.max_texture_side);
-        if w == 0 || h == 0 || img.width() != w || img.height() != h {
-            return;
-        }
-
         unsafe {
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(Some(self.vao));
+            if let Some(s) = self.image_slot.as_ref().filter(|s| s.frame_id == frame_id) {
+                let (tex, sw, sh, max_lod) = (s.tex, s.w, s.h, s.max_lod);
+                self.present_texture(
+                    gl, info, quad, tex, sw, sh, max_lod, phys_scale, filter, false, 0.0, bg_linear,
+                );
+                return;
+            }
+            let Some(img) = img else {
+                return;
+            };
+            let w = img.width().min(self.max_texture_side);
+            let h = img.height().min(self.max_texture_side);
+            if w == 0 || h == 0 || img.width() != w || img.height() != h {
+                return;
+            }
             let mut slot_opt = self.image_slot.take();
             let uploaded = self.upload_into_slot(gl, &mut slot_opt, frame_id, w, h, img);
             self.image_slot = slot_opt;
             if let Some((tex, sw, sh, max_lod)) = uploaded {
                 self.present_texture(
-                    gl, info, quad, tex, sw, sh, max_lod, phys_scale, filter, enable_fsr,
-                    sharpness, bg_linear,
-                );
-            }
-        }
-    }
-
-    /// Draws an AI-super-resolved overlay (image crop, real-time video frame, or
-    /// paused-frame reconstruction) optionally clipped right of `wipe_x_points`
-    /// for split-wipe comparison.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_ai_overlay(
-        &mut self,
-        gl: &glow::Context,
-        info: &egui::PaintCallbackInfo,
-        quad: [Pos2; 4],
-        ai_phys_scale: f32,
-        sharpness: f32,
-        bg_linear: [f32; 3],
-        ai_seq: u64,
-        img: &RgbaImage,
-    ) {
-        self.draw_ai_overlay_with_wipe(
-            gl,
-            info,
-            quad,
-            ai_phys_scale,
-            sharpness,
-            bg_linear,
-            ai_seq,
-            img,
-            None,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_ai_overlay_with_wipe(
-        &mut self,
-        gl: &glow::Context,
-        info: &egui::PaintCallbackInfo,
-        quad: [Pos2; 4],
-        ai_phys_scale: f32,
-        sharpness: f32,
-        bg_linear: [f32; 3],
-        ai_seq: u64,
-        img: &RgbaImage,
-        wipe_x_points: Option<f32>,
-    ) {
-        if self.destroyed {
-            return;
-        }
-        let w = img.width().min(self.max_texture_side);
-        let h = img.height().min(self.max_texture_side);
-        if w == 0 || h == 0 || img.width() != w || img.height() != h {
-            return;
-        }
-
-        unsafe {
-            gl.disable(glow::BLEND);
-            gl.bind_vertex_array(Some(self.vao));
-            let mut slot_opt = self.ai_slot.take();
-            let uploaded = self.upload_into_slot(gl, &mut slot_opt, ai_seq, w, h, img);
-            self.ai_slot = slot_opt;
-            if let Some((tex, sw, sh, max_lod)) = uploaded {
-                self.present_texture_with_wipe(
-                    gl,
-                    info,
-                    quad,
-                    tex,
-                    sw,
-                    sh,
-                    max_lod,
-                    ai_phys_scale,
-                    FilterMode::SharpLanczos,
-                    true,
-                    sharpness * 0.4,
-                    bg_linear,
-                    wipe_x_points,
+                    gl, info, quad, tex, sw, sh, max_lod, phys_scale, filter, false, 0.0, bg_linear,
                 );
             }
         }
@@ -1288,6 +1269,9 @@ impl MediaGlRenderer {
                         bg_linear,
                     );
                 } else {
+                    if let Some((utex, _, _)) = self.upscale_tex.take() {
+                        gl.delete_texture(utex);
+                    }
                     if !slot.mips_built && slot.max_lod > 0 && phys_scale < 0.5 {
                         self.build_linear_mips(gl, slot.tex_rgba, slot.w, slot.h, slot.max_lod);
                         slot.mips_built = true;
@@ -1313,7 +1297,14 @@ impl MediaGlRenderer {
         }
     }
 
-    unsafe fn run_video_restore(&self, gl: &glow::Context, slot: &VideoSlot, strength: f32) {
+    unsafe fn run_video_restore(&mut self, gl: &glow::Context, slot: &VideoSlot, strength: f32) {
+        let Some(prog_id) = self.ensure_restore_shader(gl).map(|s| s.prog.program) else {
+            return;
+        };
+        let (u_vr_src, u_vr_size, u_vr_strength) = {
+            let s = self.restore_shader.as_ref().expect("just created");
+            (s.u_src, s.u_size, s.u_strength)
+        };
         gl.disable(glow::SCISSOR_TEST);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
         gl.framebuffer_texture_2d(
@@ -1325,12 +1316,12 @@ impl MediaGlRenderer {
         );
         gl.viewport(0, 0, slot.w as i32, slot.h as i32);
 
-        gl.use_program(Some(self.video_restore_prog.program));
+        gl.use_program(Some(prog_id));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(slot.tex_rgba));
-        gl.uniform_1_i32(self.u_vr_src.as_ref(), 0);
-        gl.uniform_2_i32(self.u_vr_size.as_ref(), slot.w as i32, slot.h as i32);
-        gl.uniform_1_f32(self.u_vr_strength.as_ref(), strength);
+        gl.uniform_1_i32(u_vr_src.as_ref(), 0);
+        gl.uniform_2_i32(u_vr_size.as_ref(), slot.w as i32, slot.h as i32);
+        gl.uniform_1_f32(u_vr_strength.as_ref(), strength);
         gl.draw_arrays(glow::TRIANGLES, 0, 6);
 
         gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1338,13 +1329,29 @@ impl MediaGlRenderer {
     }
 
     unsafe fn run_yuv_to_rgba(
-        &self,
+        &mut self,
         gl: &glow::Context,
         slot: &VideoSlot,
         is_420: bool,
         matrix: ColorMatrix,
         range: ColorRange,
     ) {
+        let Some(prog_id) = self.ensure_yuv_shader(gl).map(|s| s.prog.program) else {
+            return;
+        };
+        let (u_y, u_u, u_v, u_ls, u_cs, u_420, u_mat, u_rng) = {
+            let s = self.yuv_shader.as_ref().expect("just created");
+            (
+                s.u_y,
+                s.u_u,
+                s.u_v,
+                s.u_luma_size,
+                s.u_chroma_size,
+                s.u_is_420,
+                s.u_matrix,
+                s.u_full_range,
+            )
+        };
         gl.disable(glow::SCISSOR_TEST);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
         gl.framebuffer_texture_2d(
@@ -1356,31 +1363,24 @@ impl MediaGlRenderer {
         );
         gl.viewport(0, 0, slot.w as i32, slot.h as i32);
 
-        gl.use_program(Some(self.yuv_prog.program));
+        gl.use_program(Some(prog_id));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(slot.tex_y));
-        gl.uniform_1_i32(self.u_yuv_y.as_ref(), 0);
+        gl.uniform_1_i32(u_y.as_ref(), 0);
 
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, Some(slot.tex_u));
-        gl.uniform_1_i32(self.u_yuv_u.as_ref(), 1);
+        gl.uniform_1_i32(u_u.as_ref(), 1);
 
         gl.active_texture(glow::TEXTURE2);
         gl.bind_texture(glow::TEXTURE_2D, Some(slot.tex_v));
-        gl.uniform_1_i32(self.u_yuv_v.as_ref(), 2);
+        gl.uniform_1_i32(u_v.as_ref(), 2);
 
-        gl.uniform_2_i32(self.u_yuv_luma_size.as_ref(), slot.w as i32, slot.h as i32);
-        gl.uniform_2_i32(
-            self.u_yuv_chroma_size.as_ref(),
-            slot.chroma_w as i32,
-            slot.chroma_h as i32,
-        );
-        gl.uniform_1_i32(self.u_yuv_is_420.as_ref(), is_420 as i32);
-        gl.uniform_1_i32(self.u_yuv_matrix.as_ref(), matrix as i32);
-        gl.uniform_1_i32(
-            self.u_yuv_full_range.as_ref(),
-            (range == ColorRange::Full) as i32,
-        );
+        gl.uniform_2_i32(u_ls.as_ref(), slot.w as i32, slot.h as i32);
+        gl.uniform_2_i32(u_cs.as_ref(), slot.chroma_w as i32, slot.chroma_h as i32);
+        gl.uniform_1_i32(u_420.as_ref(), is_420 as i32);
+        gl.uniform_1_i32(u_mat.as_ref(), matrix as i32);
+        gl.uniform_1_i32(u_rng.as_ref(), (range == ColorRange::Full) as i32);
 
         gl.draw_arrays(glow::TRIANGLES, 0, 6);
 
@@ -1394,19 +1394,26 @@ impl MediaGlRenderer {
     }
 
     unsafe fn build_linear_mips(
-        &self,
+        &mut self,
         gl: &glow::Context,
         tex: glow::Texture,
         w: u32,
         h: u32,
         max_lod: i32,
     ) {
+        let Some(prog_id) = self.ensure_mip_shader(gl).map(|s| s.prog.program) else {
+            return;
+        };
+        let (u_src, u_lvl, u_ssz, u_dsz) = {
+            let s = self.mip_shader.as_ref().expect("just created");
+            (s.u_src, s.u_src_level, s.u_src_size, s.u_dst_size)
+        };
         gl.disable(glow::SCISSOR_TEST);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
-        gl.use_program(Some(self.mip_prog.program));
+        gl.use_program(Some(prog_id));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.uniform_1_i32(self.u_mip_src.as_ref(), 0);
+        gl.uniform_1_i32(u_src.as_ref(), 0);
 
         let mut sw = w as i32;
         let mut sh = h as i32;
@@ -1415,7 +1422,6 @@ impl MediaGlRenderer {
             let dw = (sw / 2).max(1);
             let dh = (sh / 2).max(1);
 
-            // Prevent feedback loop per OpenGL spec when reading level-1 and writing level.
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_BASE_LEVEL, level - 1);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, level - 1);
 
@@ -1428,9 +1434,9 @@ impl MediaGlRenderer {
             );
             gl.viewport(0, 0, dw, dh);
 
-            gl.uniform_1_i32(self.u_mip_src_level.as_ref(), level - 1);
-            gl.uniform_2_i32(self.u_mip_src_size.as_ref(), sw, sh);
-            gl.uniform_2_i32(self.u_mip_dst_size.as_ref(), dw, dh);
+            gl.uniform_1_i32(u_lvl.as_ref(), level - 1);
+            gl.uniform_2_i32(u_ssz.as_ref(), sw, sh);
+            gl.uniform_2_i32(u_dsz.as_ref(), dw, dh);
 
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
 
@@ -1577,7 +1583,7 @@ impl MediaGlRenderer {
             vp_ndc[i * 2 + 1] = 1.0 - ((qy_px - vp.top_px as f32) / vp.height_px as f32) * 2.0;
         }
 
-        if enable_fsr && filter == FilterMode::SharpLanczos && phys_scale > 1.002 {
+        if enable_fsr && filter == FilterMode::SharpLanczos && phys_scale > 1.002 && self.ensure_easu_rcas_shaders(gl) {
             if let Some(up_tex) = self.ensure_upscale_tex(gl, clip.width_px, clip.height_px) {
                 let mut fbo_ndc = [0.0f32; 8];
                 for i in 0..4 {
@@ -1588,6 +1594,9 @@ impl MediaGlRenderer {
                     fbo_ndc[i * 2 + 1] =
                         1.0 - ((qy_px - clip.top_px as f32) / clip.height_px as f32) * 2.0;
                 }
+
+                let easu = self.easu_shader.as_ref().expect("easu ready");
+                let rcas = self.rcas_shader.as_ref().expect("rcas ready");
 
                 // Pass 1: Linear-light edge-directed FSR 1.0 EASU into offscreen clip FBO.
                 gl.disable(glow::SCISSOR_TEST);
@@ -1603,20 +1612,20 @@ impl MediaGlRenderer {
                 gl.clear_color(bg_linear[0], bg_linear[1], bg_linear[2], 0.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
 
-                gl.use_program(Some(self.easu_prog.program));
+                gl.use_program(Some(easu.prog.program));
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.uniform_2_f32_slice(self.u_easu_quad.as_ref(), &fbo_ndc);
-                gl.uniform_1_i32(self.u_easu_tex.as_ref(), 0);
-                gl.uniform_2_f32(self.u_easu_tex_size.as_ref(), w as f32, h as f32);
+                gl.uniform_2_f32_slice(easu.u_quad.as_ref(), &fbo_ndc);
+                gl.uniform_1_i32(easu.u_tex.as_ref(), 0);
+                gl.uniform_2_f32(easu.u_tex_size.as_ref(), w as f32, h as f32);
                 gl.uniform_3_f32(
-                    self.u_easu_bg_linear.as_ref(),
+                    easu.u_bg_linear.as_ref(),
                     bg_linear[0],
                     bg_linear[1],
                     bg_linear[2],
                 );
                 gl.uniform_2_f32(
-                    self.u_easu_clip_origin.as_ref(),
+                    easu.u_clip_origin.as_ref(),
                     clip.left_px as f32,
                     clip.from_bottom_px as f32,
                 );
@@ -1628,19 +1637,19 @@ impl MediaGlRenderer {
                 gl.enable(glow::SCISSOR_TEST);
                 gl.scissor(sc_left, clip.from_bottom_px, sc_width, clip.height_px);
 
-                gl.use_program(Some(self.rcas_prog.program));
+                gl.use_program(Some(rcas.prog.program));
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(up_tex));
-                gl.uniform_2_f32_slice(self.u_rcas_quad.as_ref(), &vp_ndc);
-                gl.uniform_1_i32(self.u_rcas_upscaled.as_ref(), 0);
-                gl.uniform_2_i32(self.u_rcas_clip_size.as_ref(), clip.width_px, clip.height_px);
+                gl.uniform_2_f32_slice(rcas.u_quad.as_ref(), &vp_ndc);
+                gl.uniform_1_i32(rcas.u_upscaled.as_ref(), 0);
+                gl.uniform_2_i32(rcas.u_clip_size.as_ref(), clip.width_px, clip.height_px);
                 gl.uniform_2_f32(
-                    self.u_rcas_clip_origin.as_ref(),
+                    rcas.u_clip_origin.as_ref(),
                     clip.left_px as f32,
                     clip.from_bottom_px as f32,
                 );
-                gl.uniform_1_f32(self.u_rcas_phys_scale.as_ref(), phys_scale);
-                gl.uniform_1_f32(self.u_rcas_sharpness.as_ref(), sharpness);
+                gl.uniform_1_f32(rcas.u_phys_scale.as_ref(), phys_scale);
+                gl.uniform_1_f32(rcas.u_sharpness.as_ref(), sharpness);
                 gl.draw_arrays(glow::TRIANGLES, 0, 6);
 
                 gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1690,31 +1699,27 @@ impl MediaGlRenderer {
             return;
         }
         self.destroyed = true;
+        self.release_image_slot(gl);
+        self.release_video_slot(gl);
         unsafe {
-            if let Some((tex, _, _)) = self.upscale_tex.take() {
-                gl.delete_texture(tex);
-            }
-            if let Some(s) = self.image_slot.take() {
-                gl.delete_texture(s.tex);
-            }
-            if let Some(s) = self.ai_slot.take() {
-                gl.delete_texture(s.tex);
-            }
-            if let Some(s) = self.video_slot.take() {
-                gl.delete_texture(s.tex_rgba);
-                gl.delete_texture(s.tex_enhanced);
-                gl.delete_texture(s.tex_y);
-                gl.delete_texture(s.tex_u);
-                gl.delete_texture(s.tex_v);
-            }
             gl.delete_framebuffer(self.fbo);
             gl.delete_vertex_array(self.vao);
             gl.delete_program(self.present_prog.program);
-            gl.delete_program(self.mip_prog.program);
-            gl.delete_program(self.yuv_prog.program);
-            gl.delete_program(self.easu_prog.program);
-            gl.delete_program(self.rcas_prog.program);
-            gl.delete_program(self.video_restore_prog.program);
+            if let Some(s) = self.mip_shader.take() {
+                gl.delete_program(s.prog.program);
+            }
+            if let Some(s) = self.yuv_shader.take() {
+                gl.delete_program(s.prog.program);
+            }
+            if let Some(s) = self.easu_shader.take() {
+                gl.delete_program(s.prog.program);
+            }
+            if let Some(s) = self.rcas_shader.take() {
+                gl.delete_program(s.prog.program);
+            }
+            if let Some(s) = self.restore_shader.take() {
+                gl.delete_program(s.prog.program);
+            }
         }
     }
 }

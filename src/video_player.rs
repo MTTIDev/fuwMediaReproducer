@@ -476,6 +476,7 @@ fn send_or_stop<T>(tx: &Sender<T>, mut item: T, stop: &AtomicBool) -> bool {
 struct VideoStream {
     child: Option<ManagedChild>,
     rx: Option<Receiver<VideoFrame>>,
+    recycle_tx: Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -485,7 +486,8 @@ impl VideoStream {
         let (child, mut stdout): (ManagedChild, ChildStdout) =
             ManagedChild::spawn(video_command(path, start, w, h, info))
                 .map_err(|e| e.to_string())?;
-        let (tx, rx) = bounded::<VideoFrame>(6);
+        let (tx, rx) = bounded::<VideoFrame>(3);
+        let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(5);
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let format = info.decode_format;
@@ -498,7 +500,10 @@ impl VideoStream {
             .spawn(move || {
                 let mut n: u64 = 0;
                 loop {
-                    let mut buf = vec![0u8; frame_bytes];
+                    let mut buf = recycle_rx.try_recv().unwrap_or_default();
+                    if buf.len() != frame_bytes {
+                        buf.resize(frame_bytes, 0);
+                    }
                     if stdout.read_exact(&mut buf).is_err() {
                         break;
                     }
@@ -522,6 +527,7 @@ impl VideoStream {
         Ok(Self {
             child: Some(child),
             rx: Some(rx),
+            recycle_tx,
             stop,
             thread: Some(thread),
         })
@@ -801,9 +807,19 @@ impl VideoPlayer {
             .spawn(move || {
                 let _ = tx.send(probe(&p));
             });
+        Self::new_with_probe(path, rx, mixer, autoplay)
+    }
+
+    /// Creates a player from an already-running `ffprobe` receiver (e.g., pre-window launch).
+    pub fn new_with_probe(
+        path: &Path,
+        probe_rx: Receiver<Result<VideoInfo, String>>,
+        mixer: Option<rodio::mixer::Mixer>,
+        autoplay: bool,
+    ) -> Self {
         Self {
             path: path.to_path_buf(),
-            probe_rx: Some(rx),
+            probe_rx: Some(probe_rx),
             info: None,
             error: None,
             out_size: [0, 0],
@@ -827,6 +843,37 @@ impl VideoPlayer {
             opened_at: Instant::now(),
             first_frame_at: None,
             late_frames: 0,
+        }
+    }
+
+    /// Attaches a lazily opened audio mixer; if the video stream already started
+    /// without audio, starts the audio stream synced to the current clock.
+    pub fn attach_mixer(&mut self, mixer: rodio::mixer::Mixer) {
+        self.mixer = Some(mixer.clone());
+        if self.audio.is_none() && self.video.is_some() {
+            if let Some(info) = &self.info {
+                if info.has_audio {
+                    let pos = self.clock.now(self.playing);
+                    if let Ok(a) = AudioStream::spawn(&self.path, pos, self.speed, &mixer) {
+                        a.player.set_volume(self.effective_volume());
+                        self.clock = Clock::new(pos, self.speed as f64);
+                        self.clock.audio = Some((a.consumed.clone(), a.done.clone()));
+                        if self.playing {
+                            a.player.play();
+                            self.clock.resume();
+                        }
+                        self.audio = Some(a);
+                    }
+                }
+            }
+        }
+    }
+
+    fn recycle_frame(&self, frame: VideoFrame) {
+        if let Some(v) = &self.video {
+            if let Ok(buf) = Arc::try_unwrap(frame.data) {
+                let _ = v.recycle_tx.try_send(buf);
+            }
         }
     }
 
@@ -1085,7 +1132,9 @@ impl VideoPlayer {
             self.first_frame_at = Some(Instant::now());
         }
         self.current_pts = f.pts;
-        self.current_frame = Some(f);
+        if let Some(prev) = self.current_frame.replace(f) {
+            self.recycle_frame(prev);
+        }
         ctx.request_repaint();
     }
 
@@ -1136,10 +1185,10 @@ impl VideoPlayer {
                     },
                 };
                 if f.pts <= t + half_frame {
-                    if newest.is_some() {
+                    if let Some(dropped) = newest.replace(f) {
+                        self.recycle_frame(dropped);
                         self.late_frames = self.late_frames.saturating_add(1);
                     }
-                    newest = Some(f);
                 } else {
                     self.pending = Some(f);
                     break;

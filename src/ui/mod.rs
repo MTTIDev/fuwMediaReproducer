@@ -22,22 +22,16 @@ pub enum SettingsTab {
     #[default]
     General,
     PlaybackScrub,
-    ImageEnhance,
     VideoEnhance,
-    AiReconstruct,
-    Models,
     Shortcuts,
     Privacy,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 8] = [
+    pub const ALL: [SettingsTab; 5] = [
         SettingsTab::General,
         SettingsTab::PlaybackScrub,
-        SettingsTab::ImageEnhance,
         SettingsTab::VideoEnhance,
-        SettingsTab::AiReconstruct,
-        SettingsTab::Models,
         SettingsTab::Shortcuts,
         SettingsTab::Privacy,
     ];
@@ -46,12 +40,9 @@ impl SettingsTab {
         match self {
             SettingsTab::General => 0,
             SettingsTab::PlaybackScrub => 1,
-            SettingsTab::ImageEnhance => 2,
-            SettingsTab::VideoEnhance => 3,
-            SettingsTab::AiReconstruct => 4,
-            SettingsTab::Models => 5,
-            SettingsTab::Shortcuts => 6,
-            SettingsTab::Privacy => 7,
+            SettingsTab::VideoEnhance => 2,
+            SettingsTab::Shortcuts => 3,
+            SettingsTab::Privacy => 4,
         }
     }
 }

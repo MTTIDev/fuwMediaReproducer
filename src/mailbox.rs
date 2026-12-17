@@ -1,6 +1,7 @@
 //! Generic single-slot latest-wins mailbox for background AI and preview workers.
 
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 struct SlotState<T> {
     pending: Option<T>,
@@ -56,6 +57,36 @@ impl<T> LatestSlot<T> {
     pub fn try_take(&self) -> Option<T> {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.pending.take()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending.is_some()
+    }
+
+    /// Waits up to `timeout` for an item.
+    /// Returns `None` if the slot was closed, `Some(Some(item))` if an item
+    /// arrived, or `Some(None)` if the timeout elapsed while still open.
+    pub fn take_blocking_timeout(&self, timeout: Duration) -> Option<Option<T>> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = g.pending.take() {
+            return Some(Some(item));
+        }
+        if g.closed {
+            return None;
+        }
+        let (ng, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        g = ng;
+        if let Some(item) = g.pending.take() {
+            Some(Some(item))
+        } else if g.closed {
+            None
+        } else {
+            Some(None)
+        }
     }
 
     pub fn clear(&self) {

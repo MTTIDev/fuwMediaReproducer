@@ -1,15 +1,14 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static FFMPEG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use image::codecs::gif::GifEncoder;
 use image::{Delay, Frame, ImageBuffer, Rgba, RgbaImage};
-use fuw_media_reproducer::settings::AiModelId;
 use fuw_media_reproducer::{
-    ai_upscaler, exif_info, ffmpeg, image_loader, media, thumbnails, video_ai, video_player,
+    exif_info, ffmpeg, image_loader, media, thumbnails, video_player,
 };
 
 struct TempDir(PathBuf);
@@ -218,103 +217,4 @@ fn video_1440p_preserves_native_resolution_and_bt709_yuv() {
     assert_eq!(yuv.len(), 2560 * 1440 * 3 / 2);
 
     assert_eq!(ffmpeg::live_children(), 0);
-}
-
-#[test]
-#[ignore = "downloads 1.7 MB ClearReality 4x ONNX model from Hugging Face and runs GPU DirectML inference"]
-fn ai_super_res_download_and_directml_upscale_e2e() {
-    let tmp = TempDir::new("fuw_ai_e2e");
-    let model_file = ai_upscaler::download_model_blocking(AiModelId::ClearReality4x, tmp.path())
-        .expect("download & verify 4x-ClearRealityV1 onnx model");
-    assert!(ai_upscaler::is_model_installed_at(&model_file));
-
-    // Create a 64x64 synthetic diagonal-edge image with one translucent pixel.
-    let mut img: RgbaImage = ImageBuffer::new(64, 64);
-    for y in 0..64u32 {
-        for x in 0..64u32 {
-            let px = if x > y {
-                Rgba([230, 180, 60, 255])
-            } else {
-                Rgba([24, 48, 96, 255])
-            };
-            img.put_pixel(x, y, px);
-        }
-    }
-    img.put_pixel(10, 50, Rgba([200, 100, 50, 96]));
-
-    let (out, backend) = ai_upscaler::upscale_image_with_model(&model_file, &img)
-        .expect("run 4x AI super-resolution");
-    eprintln!("AI backend used: {backend}, output size: {}x{}", out.width(), out.height());
-    assert_eq!((out.width(), out.height()), (256, 256));
-    #[cfg(windows)]
-    assert_eq!(backend, ai_upscaler::BACKEND_DIRECTML);
-
-    // Output must be non-uniform (bright top-right vs dark bottom-left) and preserve alpha.
-    let top_right = out.get_pixel(240, 16);
-    let bot_left = out.get_pixel(16, 240);
-    assert!(top_right[0] > bot_left[0] + 80, "{top_right:?} vs {bot_left:?}");
-    let alpha_sample = out.get_pixel(42, 202)[3];
-    assert!(alpha_sample < 200, "expected preserved alpha < 200, got {alpha_sample}");
-}
-
-#[test]
-#[ignore = "downloads 1.7 MB 2x-spanx2-ch48 ONNX model from Hugging Face and runs GPU DirectML video inference"]
-fn ai_video_realtime_2x_directml_e2e() {
-    let tmp = TempDir::new("fuw_vid_ai_e2e");
-    let model_file = ai_upscaler::download_model_blocking(AiModelId::Span2xFast, tmp.path())
-        .expect("download & verify 2x-spanx2-ch48 onnx model");
-    assert!(ai_upscaler::is_model_installed_at(&model_file));
-
-    // Synthetic 320x240 Yuv420p BT.601 frame: dark left half (Y=24), warm bright right half (Y=210, U=90, V=160).
-    let (w, h) = (320u32, 240u32);
-    let cw = (w / 2) as usize;
-    let ch = (h / 2) as usize;
-    let y_len = (w * h) as usize;
-    let c_len = cw * ch;
-    let mut data = vec![24u8; y_len + c_len * 2];
-    for y in 0..h as usize {
-        for x in (w as usize / 2)..w as usize {
-            data[y * w as usize + x] = 210;
-        }
-    }
-    for y in 0..ch {
-        for x in 0..cw {
-            let i = y * cw + x;
-            if x >= cw / 2 {
-                data[y_len + i] = 90;
-                data[y_len + c_len + i] = 160;
-            } else {
-                data[y_len + i] = 128;
-                data[y_len + c_len + i] = 128;
-            }
-        }
-    }
-
-    let frame = video_player::VideoFrame {
-        seq: 1,
-        pts: 0.0,
-        width: w,
-        height: h,
-        format: video_player::FrameFormat::Yuv420p,
-        matrix: video_player::ColorMatrix::Bt601,
-        range: video_player::ColorRange::Limited,
-        data: Arc::new(data),
-    };
-
-    let (out, scale, backend, ms) =
-        video_ai::upscale_video_frame_with_model(&model_file, &frame)
-            .expect("run 2x video AI inference");
-    eprintln!(
-        "Video AI backend: {backend}, scale={scale}x, output={}x{}, latency={ms:.1} ms",
-        out.width(),
-        out.height()
-    );
-    assert_eq!(scale, 2);
-    assert_eq!((out.width(), out.height()), (640, 480));
-    #[cfg(windows)]
-    assert_eq!(backend, ai_upscaler::BACKEND_DIRECTML);
-
-    let left = out.get_pixel(80, 240);
-    let right = out.get_pixel(560, 240);
-    assert!(right[0] > left[0] + 100, "{right:?} vs {left:?}");
 }

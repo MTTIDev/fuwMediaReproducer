@@ -19,12 +19,14 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use crate::ffmpeg;
 use crate::media::FFMPEG_ONLY_IMAGE_EXTENSIONS;
 
-/// Maximum number of fully decoded images kept in the cache.
-pub const CACHE_MAX_ITEMS: usize = 16;
+/// Maximum number of fully decoded images kept in the CPU cache.
+pub const CACHE_MAX_ITEMS: usize = 3;
 /// Maximum total CPU bytes held by the decoded image cache.
-pub const CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 /// Upper bound for frames kept from a single animation.
 pub const MAX_ANIMATION_FRAMES: usize = 1000;
+/// Maximum total decoded CPU bytes kept for a single animated image.
+pub const MAX_ANIMATION_BYTES: usize = 64 * 1024 * 1024;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -62,7 +64,15 @@ pub struct LoadedImage {
 
 impl LoadedImage {
     pub fn is_animated(&self) -> bool {
-        self.frames.len() > 1
+        self.frame_ids.len() > 1
+    }
+
+    pub fn has_cpu_pixels(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    pub fn frame_rgba(&self, idx: usize) -> Option<Arc<RgbaImage>> {
+        self.frames.get(idx).cloned()
     }
 
     /// Frame index to show `elapsed` after the animation started (loops).
@@ -95,14 +105,17 @@ fn frame_delay_from_ratio(numer: u32, denom: u32) -> Duration {
 
 fn collect_animation<'a>(frames: image::Frames<'a>) -> Result<Vec<DecodedFrame>, String> {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     for f in frames {
         let f = f.map_err(|e| e.to_string())?;
         let (n, d) = f.delay().numer_denom_ms();
+        let buf = f.into_buffer();
+        total_bytes += buf.as_raw().len();
         out.push(DecodedFrame {
             delay: frame_delay_from_ratio(n, d),
-            image: f.into_buffer(),
+            image: buf,
         });
-        if out.len() >= MAX_ANIMATION_FRAMES {
+        if out.len() >= MAX_ANIMATION_FRAMES || total_bytes >= MAX_ANIMATION_BYTES {
             break;
         }
     }
@@ -131,8 +144,8 @@ fn try_decode_animation(path: &Path, ext: &str) -> Option<Result<Vec<DecodedFram
     }
 }
 
-/// Converts `rgba` from an embedded RGB ICC profile into standard sRGB,
-/// preserving the alpha channel identically. Returns `true` if converted.
+/// Converts `rgba` from an embedded RGB ICC profile into standard sRGB row-by-row,
+/// avoiding a full-image heap allocation and preserving the alpha channel identically.
 pub fn apply_icc_to_srgb(rgba: &mut RgbaImage, icc: &[u8]) -> bool {
     if icc.is_empty() {
         return false;
@@ -152,18 +165,23 @@ pub fn apply_icc_to_srgb(rgba: &mut RgbaImage, icc: &[u8]) -> bool {
     ) else {
         return false;
     };
-    let src_bytes = rgba.as_raw();
-    let mut dst_bytes = vec![0u8; src_bytes.len()];
-    if transform.transform(src_bytes, &mut dst_bytes).is_err() {
+    let row_len = (rgba.width() as usize) * 4;
+    if row_len == 0 {
         return false;
     }
-    // Preserve exact alpha values from the decoded image.
-    let (src_px, _) = src_bytes.as_chunks::<4>();
-    let (dst_px, _) = dst_bytes.as_chunks_mut::<4>();
-    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-        d[3] = s[3];
+    let mut dst_row = vec![0u8; row_len];
+    let raw = rgba.as_mut();
+    for row in raw.chunks_exact_mut(row_len) {
+        if transform.transform(row, &mut dst_row).is_err() {
+            return false;
+        }
+        let (src_px, _) = row.as_chunks::<4>();
+        let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            d[3] = s[3];
+        }
+        row.copy_from_slice(&dst_row);
     }
-    rgba.as_mut().copy_from_slice(&dst_bytes);
     true
 }
 
@@ -320,9 +338,14 @@ enum LoadResult {
     Err(PathBuf, String),
 }
 
-/// Loads, caches and prefetches full-resolution images in the background.
+/// Loads, caches and prefetches full-resolution images with lazy worker threads.
 pub struct ImageLoader {
+    ctx: egui::Context,
+    workers_count: usize,
+    max_side: u32,
     tx: Sender<Request>,
+    req_rx: Option<Receiver<Request>>,
+    res_tx: Sender<LoadResult>,
     rx: Receiver<LoadResult>,
     generation: Arc<AtomicU64>,
     cache: HashMap<PathBuf, Arc<LoadedImage>>,
@@ -336,12 +359,33 @@ impl ImageLoader {
     pub fn new(ctx: &egui::Context, workers: usize, max_side: u32) -> Self {
         let (tx, req_rx) = unbounded::<Request>();
         let (res_tx, rx) = unbounded::<LoadResult>();
-        let generation = Arc::new(AtomicU64::new(0));
-        for i in 0..workers.max(1) {
+        Self {
+            ctx: ctx.clone(),
+            workers_count: workers.max(1),
+            max_side,
+            tx,
+            req_rx: Some(req_rx),
+            res_tx,
+            rx,
+            generation: Arc::new(AtomicU64::new(0)),
+            cache: HashMap::new(),
+            lru: VecDeque::new(),
+            bytes: 0,
+            pending: HashSet::new(),
+            errors: HashMap::new(),
+        }
+    }
+
+    fn ensure_workers_started(&mut self) {
+        let Some(req_rx) = self.req_rx.take() else {
+            return;
+        };
+        let max_side = self.max_side;
+        for i in 0..self.workers_count {
             let req_rx = req_rx.clone();
-            let res_tx = res_tx.clone();
-            let generation = generation.clone();
-            let ctx = ctx.clone();
+            let res_tx = self.res_tx.clone();
+            let generation = self.generation.clone();
+            let ctx = self.ctx.clone();
             thread::Builder::new()
                 .name(format!("fuw-img-{i}"))
                 .spawn(move || {
@@ -361,21 +405,57 @@ impl ImageLoader {
                 })
                 .expect("failed to spawn image worker");
         }
-        Self {
-            tx,
-            rx,
-            generation,
-            cache: HashMap::new(),
-            lru: VecDeque::new(),
-            bytes: 0,
-            pending: HashSet::new(),
-            errors: HashMap::new(),
+    }
+
+    /// Injects an externally decoded image (e.g., pre-window double-click decode).
+    pub fn inject_decoded(&mut self, path: PathBuf, res: Result<DecodedImage, String>) {
+        self.pending.remove(&path);
+        match res {
+            Ok(d) => {
+                let loaded = into_loaded(d);
+                if let Some(old) = self.cache.remove(&path) {
+                    self.bytes -= old.bytes;
+                    self.lru.retain(|p| p != &path);
+                }
+                self.bytes += loaded.bytes;
+                self.cache.insert(path.clone(), Arc::new(loaded));
+                self.lru.push_back(path.clone());
+                self.evict(&path);
+            }
+            Err(e) => {
+                self.errors.insert(path, e);
+            }
         }
+    }
+
+    /// Drops CPU RGBA pixels for a static image once uploaded to GPU texture, keeping metadata.
+    pub fn release_cpu_pixels(&mut self, path: &Path) {
+        let Some(existing) = self.cache.get(path).cloned() else {
+            return;
+        };
+        if existing.is_animated() || !existing.has_cpu_pixels() {
+            return;
+        }
+        let freed = existing.bytes;
+        let slim = Arc::new(LoadedImage {
+            frames: Vec::new(),
+            frame_ids: existing.frame_ids.clone(),
+            delays: existing.delays.clone(),
+            total_duration: existing.total_duration,
+            size: existing.size,
+            original_size: existing.original_size,
+            bytes: 0,
+            via_ffmpeg: existing.via_ffmpeg,
+            icc_converted: existing.icc_converted,
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        self.cache.insert(path.to_path_buf(), slim);
     }
 
     /// Requests `current` with the highest priority plus prefetch of
     /// `neighbors`. Bumps the generation so queued stale requests are dropped.
     pub fn request(&mut self, current: &Path, neighbors: &[PathBuf]) {
+        self.ensure_workers_started();
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.pending.clear();
         let mut want: Vec<&Path> = vec![current];
@@ -495,5 +575,36 @@ mod tests {
             assert!(apply_icc_to_srgb(&mut img, &icc_bytes));
             assert_eq!(img.get_pixel(0, 0).0[3], 123);
         }
+    }
+
+    #[test]
+    fn release_cpu_pixels_zeros_bytes_and_preserves_metadata() {
+        let ctx = egui::Context::default();
+        let mut loader = ImageLoader::new(&ctx, 1, 4096);
+        let path = PathBuf::from("sample.png");
+        let dec = DecodedImage {
+            frames: vec![DecodedFrame {
+                image: RgbaImage::new(100, 80),
+                delay: Duration::ZERO,
+            }],
+            original_size: [100, 80],
+            via_ffmpeg: false,
+            icc_converted: true,
+        };
+        loader.inject_decoded(path.clone(), Ok(dec));
+        assert_eq!(loader.cached_bytes(), 100 * 80 * 4);
+
+        let before = loader.get(&path).unwrap();
+        let orig_id = before.frame_ids[0];
+        assert!(before.has_cpu_pixels());
+
+        loader.release_cpu_pixels(&path);
+        assert_eq!(loader.cached_bytes(), 0);
+        let after = loader.get(&path).unwrap();
+        assert!(!after.has_cpu_pixels());
+        assert_eq!(after.frame_ids[0], orig_id);
+        assert_eq!(after.original_size, [100, 80]);
+        assert_eq!(after.size, [100, 80]);
+        assert!(after.icc_converted);
     }
 }

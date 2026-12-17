@@ -1,15 +1,16 @@
-//! Hyper-fast 3-tier video scrub preview engine.
+//! Hyper-fast, ultra-low-RAM 3-tier video scrub preview engine.
 //!
-//! * **Tier 0 (Storyboard — 0 ms perceived)**: Pre-warmed keyframe snapshots across
+//! * **Tier 0 (Storyboard — 0 ms perceived):** Pre-warmed keyframe snapshots across
 //!   the whole timeline (`BTreeMap<u32, TextureHandle>`), decoded in bit-reversed
-//!   (van der Corput) order at `BELOW_NORMAL_PRIORITY_CLASS` with automatic
-//!   playback back-pressure throttling so 4K playback never stutters.
-//! * **Tier 1 (Fresh — ~42–100 ms)**: 2 latest-wins workers decoding the nearest
-//!   keyframe at quantized track buckets (`LRU 48`), using single-threaded fast
-//!   keyframe seek + raw `rgb24` pipe.
-//! * **Tier 2 (Exact — ~210 ms)**: 1 cancellable dwell worker (triggers after the
-//!   cursor stays within ±1 bucket for 250 ms) that performs frame-accurate decode
-//!   and is killed immediately if the cursor moves away.
+//!   (van der Corput) order so a coarse timeline overview populates immediately and
+//!   refines progressively, with automatic playback back-pressure throttling.
+//! * **Tier 1 (Fresh — ~2–15 ms on Windows Media Foundation, fallback FFmpeg):**
+//!   In-process hardware-accelerated `MfScrubDecoder` keeps one `IMFSourceReader`
+//!   open while scrubbing (auto-released after 12 s idle so playback uses 0 MB),
+//!   plus forward-glide skipping `SetCurrentPosition` on small cursor moves.
+//! * **Tier 2 (Exact — millisecond precision after 35 ms MF / 100 ms FFmpeg dwell):**
+//!   Continues from the active keyframe to the exact frame within half a frame
+//!   period of the cursor timestamp.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -25,18 +26,20 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::{ImageFormat, RgbImage};
-use sha2::{Digest, Sha256};
 
 use crate::ffmpeg::{self, ChildKiller, ManagedChild, ProcessPriority, Watchdog};
 use crate::mailbox::LatestSlot;
+use crate::mf_scrub::{MfScrubDecoder, MfThreadGuard};
 use crate::settings::StoryboardDensity;
 use crate::video_player::VideoInfo;
 
-const STORYBOARD_LONG_SIDE: u32 = 192;
-const FRESH_LRU_MAX: usize = 48;
-const EXACT_LRU_MAX: usize = 24;
-const TIER2_DWELL_MS: u64 = 250;
+const STORYBOARD_LONG_SIDE: u32 = 160;
+const FRESH_LRU_MAX: usize = 24;
+const EXACT_LRU_MAX: usize = 16;
+const TIER2_DWELL_MS_MF: u64 = 35;
+const TIER2_DWELL_MS_FFMPEG: u64 = 100;
 const TIER0_MAX_WORKERS: usize = 4;
+const MF_IDLE_DROP_SECS: u64 = 12;
 
 /// Which cache tier supplied a preview frame (higher = fresher/more accurate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +59,7 @@ pub struct PreviewFrame {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScrubStats {
+    pub engine: &'static str,
     pub storyboard_ready: usize,
     pub storyboard_total: usize,
     pub fresh_cached: usize,
@@ -98,21 +102,21 @@ pub fn storyboard_count(duration: f64, density: StoryboardDensity) -> usize {
         return 0;
     }
     let (step, min_c, max_c) = match density {
-        StoryboardDensity::Compact => (20.0, 16usize, 64usize),
-        StoryboardDensity::Standard => (10.0, 32usize, 256usize),
-        StoryboardDensity::Dense => (5.0, 64usize, 256usize),
+        StoryboardDensity::Compact => (20.0, 16usize, 48usize),
+        StoryboardDensity::Standard => (10.0, 32usize, 96usize),
+        StoryboardDensity::Dense => (5.0, 64usize, 160usize),
     };
     let raw = (duration / step).ceil().max(1.0) as usize;
     raw.next_power_of_two().clamp(min_c, max_c)
 }
 
-/// Quantizes `t` into a stable seek bucket based on track width in physical px.
+/// Quantizes `t` into a millisecond-capable seek bucket based on track width in physical px.
 pub fn quantize_bucket(t: f64, duration: f64, track_width_px: f32) -> (i64, f64) {
     let dur = duration.max(0.01);
     let clamped_t = t.clamp(0.0, dur);
-    let q = (dur / (track_width_px.max(1.0) as f64)).max(0.25);
+    let q = (dur / (track_width_px.max(1.0) as f64)).max(0.016);
     let bucket = (clamped_t / q).round() as i64;
-    let qt = ((bucket as f64) * q).clamp(0.0, (dur - 0.02).max(0.0));
+    let qt = ((bucket as f64) * q).clamp(0.0, (dur - 0.015).max(0.0));
     (bucket, qt)
 }
 
@@ -136,9 +140,6 @@ fn hdr_transfer_name(info: &VideoInfo) -> &'static str {
 }
 
 /// Builds a fast raw-`rgb24` single-frame preview `ffmpeg` command.
-///
-/// Keyframe mode passes `-threads 1 -skip_frame nokey -skip_loop_filter all -flags2 fast
-/// -noaccurate_seek` before `-ss`, scaling HDR before `zscale` + Hable tone mapping.
 #[allow(clippy::too_many_arguments)]
 pub fn build_preview_ffmpeg_cmd(
     path: &Path,
@@ -167,9 +168,6 @@ pub fn build_preview_ffmpeg_cmd(
             cmd.args(["-skip_frame", "nokey"]);
         }
         cmd.args(["-skip_loop_filter", "all", "-flags2", "fast", "-noaccurate_seek"]);
-    }
-    if info.sar_corrected {
-        // Pre-scale works smoothly on display aspect if SAR is folded in after autorotate.
     }
     let seek_t = t.max(0.0);
     cmd.args(["-ss", &format!("{seek_t:.3}")])
@@ -220,7 +218,6 @@ fn remove_killer(reg: &ActiveKillers, id: u64) {
 }
 
 /// Decodes a single `rgb24` frame with watchdog + cancellation support.
-/// Never holds the child mutex while blocked reading `stdout`.
 pub fn decode_preview_rgb24(
     cmd: Command,
     out_w: u32,
@@ -267,8 +264,7 @@ pub fn decode_preview_rgb24(
     Ok(buf)
 }
 
-/// High-level single-frame preview decoder (handles EOF retry, intra-refresh fallback,
-/// and HDR `zscale` fallback cleanly).
+/// High-level single-frame FFmpeg preview decoder (HDR / non-MF fallback & bench).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_preview_image(
     path: &Path,
@@ -332,7 +328,6 @@ pub fn decode_preview_image(
 }
 
 /// Probes keyframe packet timestamps in batched `ffprobe -read_intervals` calls.
-/// Returns one resolved timestamp per input anchor (or stops early on timeout).
 pub fn probe_keyframe_pts_batch(
     path: &Path,
     times: &[f64],
@@ -436,6 +431,19 @@ impl Tier0Scheduler {
         }
     }
 
+    fn wait_allowed_for(&self, gen: u64) -> Option<usize> {
+        let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.shutdown || g.gen != gen {
+                return None;
+            }
+            if g.max_concurrent > 0 {
+                return Some(g.max_concurrent);
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn push_batch(&self, gen: u64, jobs: Vec<Tier0Job>) {
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if g.shutdown || g.gen != gen {
@@ -483,12 +491,17 @@ struct FreshJob {
     gen: u64,
     bucket: i64,
     t: f64,
+    exact: bool,
     path: PathBuf,
     info: VideoInfo,
     long_side: u32,
 }
 
 enum ScrubEvent {
+    Engine {
+        gen: u64,
+        engine: &'static str,
+    },
     Tier0 {
         gen: u64,
         pts_ms: u32,
@@ -526,6 +539,24 @@ struct CachedTex {
     last_used: u64,
 }
 
+fn fnv1a_128_hex(parts: &[&[u8]]) -> String {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0xaf63_bd4c_8601_b7dfu64;
+    for chunk in parts {
+        for &b in *chunk {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 ^= (b as u64).wrapping_add(0x9e37);
+            h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        }
+        h1 ^= 0xff;
+        h2 ^= 0xff;
+    }
+    let mut hex = String::with_capacity(24);
+    let _ = write!(&mut hex, "{h1:016x}{:08x}", (h2 >> 32) as u32);
+    hex
+}
+
 fn cache_dir_for_video(path: &Path, info: &VideoInfo, dims: [u32; 2]) -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
@@ -537,18 +568,13 @@ fn cache_dir_for_video(path: &Path, info: &VideoInfo, dims: [u32; 2]) -> Option<
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut h = Sha256::new();
-    h.update(path.to_string_lossy().as_bytes());
-    h.update(meta.len().to_le_bytes());
-    h.update(mtime.to_le_bytes());
-    h.update(dims[0].to_le_bytes());
-    h.update(dims[1].to_le_bytes());
-    h.update((info.duration * 1000.0).round().to_bits().to_le_bytes());
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(24);
-    for b in &digest[..12] {
-        let _ = write!(&mut hex, "{b:02x}");
-    }
+    let len_b = meta.len().to_le_bytes();
+    let mt_b = mtime.to_le_bytes();
+    let d0_b = dims[0].to_le_bytes();
+    let d1_b = dims[1].to_le_bytes();
+    let dur_b = (info.duration * 1000.0).round().to_bits().to_le_bytes();
+    let p_str = path.to_string_lossy();
+    let hex = fnv1a_128_hex(&[p_str.as_bytes(), &len_b, &mt_b, &d0_b, &d1_b, &dur_b]);
     Some(
         PathBuf::from(base)
             .join("fuwMediaReproducer")
@@ -584,11 +610,13 @@ fn save_qoi_disk(cache_dir: &Path, pts_ms: u32, w: u32, h: u32, rgb: &[u8]) {
     }
 }
 
-/// Manages 3-tier non-blocking scrub preview generation and caching.
+/// Manages 3-tier non-blocking scrub preview generation and caching with lazy threads.
 pub struct ScrubPreviewManager {
     ctx: egui::Context,
     generation: Arc<AtomicU64>,
+    mf_failed_gen: Arc<AtomicU64>,
     tier0_sched: Arc<Tier0Scheduler>,
+    mf_slot: Arc<LatestSlot<FreshJob>>,
     tier1_slot: Arc<LatestSlot<FreshJob>>,
     tier1_in_flight: Arc<Mutex<HashSet<(u64, i64)>>>,
     tier2_slot: Arc<LatestSlot<FreshJob>>,
@@ -596,10 +624,13 @@ pub struct ScrubPreviewManager {
     active_killers: Arc<ActiveKillers>,
     rx: Receiver<ScrubEvent>,
     tx: Sender<ScrubEvent>,
+    mf_worker_started: bool,
+    ffmpeg_workers_started: bool,
     workers: Vec<JoinHandle<()>>,
 
     current_path: Option<PathBuf>,
     current_info: Option<VideoInfo>,
+    using_mf: bool,
     opened_at: Instant,
     tier0_delay: Duration,
     tier0_started: bool,
@@ -614,107 +645,141 @@ pub struct ScrubPreviewManager {
     exact_lru: HashMap<i64, CachedTex>,
     use_stamp: u64,
 
-    dwell_bucket: Option<(i64, Instant)>,
-    last_tier2_req_bucket: Option<i64>,
+    dwell_anchor: Option<(i64, f64, Instant)>,
+    last_tier2_req: Option<(i64, f64)>,
 
     stats: ScrubStats,
     fresh_latencies: VecDeque<f32>,
 }
 
 impl ScrubPreviewManager {
+    /// Constructs manager with ZERO spawned background threads until a video opens.
     pub fn new(ctx: &egui::Context) -> Self {
-        let generation = Arc::new(AtomicU64::new(0));
-        let tier0_sched = Arc::new(Tier0Scheduler::new());
-        let tier1_slot = Arc::new(LatestSlot::new());
-        let tier1_in_flight = Arc::new(Mutex::new(HashSet::new()));
-        let tier2_slot = Arc::new(LatestSlot::new());
-        let tier2_killer = Arc::new(Mutex::new(None));
-        let active_killers = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = unbounded();
-        let mut workers = Vec::new();
+        Self {
+            ctx: ctx.clone(),
+            generation: Arc::new(AtomicU64::new(0)),
+            mf_failed_gen: Arc::new(AtomicU64::new(0)),
+            tier0_sched: Arc::new(Tier0Scheduler::new()),
+            mf_slot: Arc::new(LatestSlot::new()),
+            tier1_slot: Arc::new(LatestSlot::new()),
+            tier1_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            tier2_slot: Arc::new(LatestSlot::new()),
+            tier2_killer: Arc::new(Mutex::new(None)),
+            active_killers: Arc::new(Mutex::new(Vec::new())),
+            rx,
+            tx,
+            mf_worker_started: false,
+            ffmpeg_workers_started: false,
+            workers: Vec::new(),
+            current_path: None,
+            current_info: None,
+            using_mf: false,
+            opened_at: Instant::now(),
+            tier0_delay: Duration::from_millis(150),
+            tier0_started: false,
+            low_queue_since: None,
+            healthy_queue_since: None,
+            paused_for_playback: false,
+            storyboard: BTreeMap::new(),
+            storyboard_dims: [STORYBOARD_LONG_SIDE, 90],
+            storyboard_total: 0,
+            fresh_lru: HashMap::new(),
+            exact_lru: HashMap::new(),
+            use_stamp: 0,
+            dwell_anchor: None,
+            last_tier2_req: None,
+            stats: ScrubStats {
+                engine: "—",
+                ..ScrubStats::default()
+            },
+            fresh_latencies: VecDeque::new(),
+        }
+    }
 
-        // 4 Tier-0 background storyboard workers.
+    fn ensure_mf_worker_started(&mut self) {
+        if self.mf_worker_started {
+            return;
+        }
+        self.mf_worker_started = true;
+        let slot = self.mf_slot.clone();
+        let gen_ref = self.generation.clone();
+        let mf_failed = self.mf_failed_gen.clone();
+        let fallback_t1 = self.tier1_slot.clone();
+        let fallback_t2 = self.tier2_slot.clone();
+        let ev_tx = self.tx.clone();
+        let ui_ctx = self.ctx.clone();
+        if let Ok(h) = thread::Builder::new()
+            .name("fuw-scrub-mf".into())
+            .spawn(move || {
+                mf_hover_worker_loop(
+                    slot,
+                    gen_ref,
+                    mf_failed,
+                    fallback_t1,
+                    fallback_t2,
+                    ev_tx,
+                    ui_ctx,
+                );
+            })
+        {
+            self.workers.push(h);
+        }
+    }
+
+    fn ensure_ffmpeg_workers_started(&mut self) {
+        if self.ffmpeg_workers_started {
+            return;
+        }
+        self.ffmpeg_workers_started = true;
+
         for idx in 0..TIER0_MAX_WORKERS {
-            let sched = tier0_sched.clone();
-            let gen_ref = generation.clone();
-            let active_k = active_killers.clone();
-            let ev_tx = tx.clone();
-            let ui_ctx = ctx.clone();
+            let sched = self.tier0_sched.clone();
+            let gen_ref = self.generation.clone();
+            let active_k = self.active_killers.clone();
+            let ev_tx = self.tx.clone();
+            let ui_ctx = self.ctx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name(format!("fuw-scrub-t0-{idx}"))
                 .spawn(move || {
                     tier0_worker_loop(sched, gen_ref, active_k, ev_tx, ui_ctx);
                 })
             {
-                workers.push(h);
+                self.workers.push(h);
             }
         }
 
-        // 2 Tier-1 fresh keyframe workers.
         for idx in 0..2 {
-            let slot = tier1_slot.clone();
-            let in_f = tier1_in_flight.clone();
-            let gen_ref = generation.clone();
-            let active_k = active_killers.clone();
-            let ev_tx = tx.clone();
-            let ui_ctx = ctx.clone();
+            let slot = self.tier1_slot.clone();
+            let in_f = self.tier1_in_flight.clone();
+            let gen_ref = self.generation.clone();
+            let active_k = self.active_killers.clone();
+            let ev_tx = self.tx.clone();
+            let ui_ctx = self.ctx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name(format!("fuw-scrub-t1-{idx}"))
                 .spawn(move || {
                     tier1_worker_loop(slot, in_f, gen_ref, active_k, ev_tx, ui_ctx);
                 })
             {
-                workers.push(h);
+                self.workers.push(h);
             }
         }
 
-        // 1 Tier-2 exact dwell worker.
         {
-            let slot = tier2_slot.clone();
-            let gen_ref = generation.clone();
-            let t2_k = tier2_killer.clone();
-            let ev_tx = tx.clone();
-            let ui_ctx = ctx.clone();
+            let slot = self.tier2_slot.clone();
+            let gen_ref = self.generation.clone();
+            let t2_k = self.tier2_killer.clone();
+            let ev_tx = self.tx.clone();
+            let ui_ctx = self.ctx.clone();
             if let Ok(h) = thread::Builder::new()
                 .name("fuw-scrub-t2".into())
                 .spawn(move || {
                     tier2_worker_loop(slot, gen_ref, t2_k, ev_tx, ui_ctx);
                 })
             {
-                workers.push(h);
+                self.workers.push(h);
             }
-        }
-
-        Self {
-            ctx: ctx.clone(),
-            generation,
-            tier0_sched,
-            tier1_slot,
-            tier1_in_flight,
-            tier2_slot,
-            tier2_killer,
-            active_killers,
-            rx,
-            tx,
-            workers,
-            current_path: None,
-            current_info: None,
-            opened_at: Instant::now(),
-            tier0_delay: Duration::from_millis(1500),
-            tier0_started: false,
-            low_queue_since: None,
-            healthy_queue_since: None,
-            paused_for_playback: false,
-            storyboard: BTreeMap::new(),
-            storyboard_dims: [STORYBOARD_LONG_SIDE, 108],
-            storyboard_total: 0,
-            fresh_lru: HashMap::new(),
-            exact_lru: HashMap::new(),
-            use_stamp: 0,
-            dwell_bucket: None,
-            last_tier2_req_bucket: None,
-            stats: ScrubStats::default(),
-            fresh_latencies: VecDeque::new(),
         }
     }
 
@@ -732,7 +797,7 @@ impl ScrubPreviewManager {
             opened_at,
             density,
             disk_cache,
-            Duration::from_millis(1500),
+            Duration::from_millis(150),
         );
     }
 
@@ -746,21 +811,38 @@ impl ScrubPreviewManager {
         tier0_delay: Duration,
     ) {
         self.clear();
-        if !ffmpeg::available() || info.duration <= 0.0 || info.width == 0 || info.height == 0 {
+        if info.duration <= 0.0 || info.width == 0 || info.height == 0 {
             return;
         }
+        let want_mf = cfg!(windows) && !info.is_hdr;
+        if !want_mf && !ffmpeg::available() {
+            return;
+        }
+
         let gen = self.generation.load(Ordering::SeqCst);
         let n = storyboard_count(info.duration, density);
         let dims = preview_dims(info.width, info.height, STORYBOARD_LONG_SIDE);
 
         self.current_path = Some(path.clone());
         self.current_info = Some(info.clone());
+        self.using_mf = want_mf;
         self.opened_at = opened_at;
         self.tier0_delay = tier0_delay;
         self.tier0_started = tier0_delay.is_zero();
         self.storyboard_dims = dims;
         self.storyboard_total = n;
         self.stats.storyboard_total = n;
+        self.stats.engine = if want_mf { "MF" } else { "FFmpeg" };
+
+        if want_mf {
+            self.ensure_mf_worker_started();
+        }
+        if !want_mf || ffmpeg::available() {
+            // Keep FFmpeg threads lazy until either needed now (HDR) or MF fails.
+            if !want_mf {
+                self.ensure_ffmpeg_workers_started();
+            }
+        }
 
         if tier0_delay.is_zero() {
             self.tier0_sched.reset(gen, 4);
@@ -775,6 +857,7 @@ impl ScrubPreviewManager {
         };
 
         let gen_ref = self.generation.clone();
+        let mf_failed = self.mf_failed_gen.clone();
         let sched = self.tier0_sched.clone();
         let active_k = self.active_killers.clone();
         let ev_tx = self.tx.clone();
@@ -786,8 +869,10 @@ impl ScrubPreviewManager {
                 plan_storyboard(
                     gen,
                     gen_ref,
+                    mf_failed,
                     path,
                     info_cl,
+                    want_mf,
                     n,
                     dims,
                     cache_dir,
@@ -803,6 +888,7 @@ impl ScrubPreviewManager {
     pub fn clear(&mut self) {
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.tier0_sched.reset(new_gen, 0);
+        self.mf_slot.clear();
         self.tier1_slot.clear();
         self.tier2_slot.clear();
         self.tier1_in_flight
@@ -831,6 +917,7 @@ impl ScrubPreviewManager {
 
         self.current_path = None;
         self.current_info = None;
+        self.using_mf = false;
         self.tier0_started = false;
         self.low_queue_since = None;
         self.healthy_queue_since = None;
@@ -839,9 +926,12 @@ impl ScrubPreviewManager {
         self.storyboard_total = 0;
         self.fresh_lru.clear();
         self.exact_lru.clear();
-        self.dwell_bucket = None;
-        self.last_tier2_req_bucket = None;
-        self.stats = ScrubStats::default();
+        self.dwell_anchor = None;
+        self.last_tier2_req = None;
+        self.stats = ScrubStats {
+            engine: "—",
+            ..ScrubStats::default()
+        };
         self.fresh_latencies.clear();
     }
 
@@ -854,8 +944,25 @@ impl ScrubPreviewManager {
         queue_len: usize,
     ) {
         let active_gen = self.generation.load(Ordering::Relaxed);
+        if self.using_mf && self.mf_failed_gen.load(Ordering::Relaxed) == active_gen {
+            self.using_mf = false;
+            self.stats.engine = "FFmpeg";
+            if ffmpeg::available() {
+                self.ensure_ffmpeg_workers_started();
+            }
+        }
+
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                ScrubEvent::Engine { gen, engine } if gen == active_gen => {
+                    self.stats.engine = engine;
+                    if engine == "FFmpeg" {
+                        self.using_mf = false;
+                        if ffmpeg::available() {
+                            self.ensure_ffmpeg_workers_started();
+                        }
+                    }
+                }
                 ScrubEvent::Tier0 {
                     gen,
                     pts_ms,
@@ -900,7 +1007,7 @@ impl ScrubPreviewManager {
                     );
                     self.evict_fresh();
                     self.record_fresh_latency(elapsed_ms);
-                    if elapsed_ms > 1000.0 {
+                    if elapsed_ms > 1000.0 && !self.using_mf {
                         self.stats.unindexed = true;
                     }
                     if hdr_fallback {
@@ -944,9 +1051,9 @@ impl ScrubPreviewManager {
         if !self.tier0_started {
             let ready_open = now.duration_since(self.opened_at) >= self.tier0_delay;
             let ready_frame = first_frame_at
-                .map(|ff| now.duration_since(ff) >= Duration::from_millis(500))
+                .map(|ff| now.duration_since(ff) >= Duration::from_millis(80))
                 .unwrap_or(false);
-            if ready_open && (ready_frame || now.duration_since(self.opened_at) >= Duration::from_secs(3)) {
+            if ready_open && (ready_frame || now.duration_since(self.opened_at) >= Duration::from_secs(2)) {
                 self.tier0_started = true;
             } else {
                 self.tier0_sched.set_max_concurrent(0);
@@ -979,7 +1086,7 @@ impl ScrubPreviewManager {
 
         let max_c = if self.paused_for_playback {
             0
-        } else if scrubbing || self.stats.fresh_p50_ms.is_some_and(|p| p > 250.0) {
+        } else if scrubbing || (!self.using_mf && self.stats.fresh_p50_ms.is_some_and(|p| p > 250.0)) {
             1
         } else if playing {
             2
@@ -1033,7 +1140,7 @@ impl ScrubPreviewManager {
     }
 
     /// Looks up the best available preview tier for timestamp `t` and queues Tier 1
-    /// (and Tier 2 after dwelling 250 ms) asynchronously.
+    /// (and Tier 2 after dwelling 35 ms MF / 100 ms FFmpeg).
     pub fn request(
         &mut self,
         t: f64,
@@ -1047,70 +1154,127 @@ impl ScrubPreviewManager {
             return None;
         }
         let gen = self.generation.load(Ordering::Relaxed);
+        let active_mf =
+            self.using_mf && self.mf_failed_gen.load(Ordering::Relaxed) != gen;
         let (bucket, qt) = quantize_bucket(t, dur, track_width_px);
-        let long_side = card_long_side_px.clamp(256, 480);
+        let clamped_t = t.clamp(0.0, (dur - 0.015).max(0.0));
+        let long_side = card_long_side_px.clamp(220, 480);
 
-        // Dwell tracker for Tier 2 exact seek.
+        let dwell_ms = if active_mf {
+            TIER2_DWELL_MS_MF
+        } else {
+            TIER2_DWELL_MS_FFMPEG
+        };
         let now = Instant::now();
         let mut cancel_tier2 = false;
-        match self.dwell_bucket {
-            Some((prev_b, since)) if (bucket - prev_b).abs() <= 1 => {
-                if now.duration_since(since) >= Duration::from_millis(TIER2_DWELL_MS)
-                    && self.last_tier2_req_bucket != Some(bucket)
-                    && !self.exact_lru.contains_key(&bucket)
+        let mut posted_exact = false;
+
+        match self.dwell_anchor {
+            Some((prev_b, prev_t, since))
+                if (bucket - prev_b).abs() <= 1 && (clamped_t - prev_t).abs() <= 0.08 =>
+            {
+                let already_exact = self
+                    .exact_lru
+                    .get(&bucket)
+                    .is_some_and(|e| (e.pts - clamped_t).abs() <= 0.035);
+                let already_fresh = self
+                    .fresh_lru
+                    .get(&bucket)
+                    .is_some_and(|e| (e.pts - clamped_t).abs() <= 0.025);
+                let same_req = self
+                    .last_tier2_req
+                    .is_some_and(|(rb, rt)| rb == bucket && (rt - clamped_t).abs() <= 0.035);
+
+                if now.duration_since(since) >= Duration::from_millis(dwell_ms)
+                    && !same_req
+                    && !already_exact
+                    && !already_fresh
                 {
-                    let already_close = self
-                        .fresh_lru
-                        .get(&bucket)
-                        .is_some_and(|e| (e.pts - t).abs() <= 0.15);
-                    if !already_close {
-                        self.last_tier2_req_bucket = Some(bucket);
-                        self.tier2_slot.post(FreshJob {
-                            gen,
-                            bucket,
-                            t: t.clamp(0.0, (dur - 0.02).max(0.0)),
-                            path: path.clone(),
-                            info: info.clone(),
-                            long_side,
-                        });
+                    self.last_tier2_req = Some((bucket, clamped_t));
+                    let job = FreshJob {
+                        gen,
+                        bucket,
+                        t: clamped_t,
+                        exact: true,
+                        path: path.clone(),
+                        info: info.clone(),
+                        long_side,
+                    };
+                    if active_mf {
+                        self.mf_slot.post(job);
+                        posted_exact = true;
+                    } else if ffmpeg::available() {
+                        self.ensure_ffmpeg_workers_started();
+                        self.tier2_slot.post(job);
+                        posted_exact = true;
                     }
                 }
             }
             Some(_) => {
                 cancel_tier2 = true;
-                self.dwell_bucket = Some((bucket, now));
-                self.last_tier2_req_bucket = None;
+                self.dwell_anchor = Some((bucket, clamped_t, now));
+                self.last_tier2_req = None;
             }
             None => {
-                self.dwell_bucket = Some((bucket, now));
-                self.last_tier2_req_bucket = None;
+                self.dwell_anchor = Some((bucket, clamped_t, now));
+                self.last_tier2_req = None;
             }
         }
-        if cancel_tier2 {
+        if cancel_tier2 && !active_mf {
             self.kill_tier2();
         }
 
-        // Queue Tier 1 if not cached in fresh_lru or already in-flight for this bucket.
-        if !self.fresh_lru.contains_key(&bucket) {
-            let inflight = self
-                .tier1_in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(gen, bucket));
-            if !inflight {
-                self.tier1_slot.post(FreshJob {
+        // Queue fast Tier 1 if bucket isn't cached (and we didn't just queue an exact job for it).
+        if !posted_exact && !self.fresh_lru.contains_key(&bucket) {
+            if active_mf {
+                self.mf_slot.post(FreshJob {
                     gen,
                     bucket,
                     t: qt,
+                    exact: false,
                     path,
                     info,
                     long_side,
                 });
+            } else if ffmpeg::available() {
+                self.ensure_ffmpeg_workers_started();
+                let inflight = self
+                    .tier1_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&(gen, bucket));
+                if !inflight {
+                    self.tier1_slot.post(FreshJob {
+                        gen,
+                        bucket,
+                        t: qt,
+                        exact: false,
+                        path,
+                        info,
+                        long_side,
+                    });
+                }
             }
         }
 
-        // Return best available tier: Exact -> Fresh -> Storyboard floor/nearest.
+        // Return best available tier: closest among Exact / Fresh -> nearest adjacent Fresh -> closest Storyboard.
         self.use_stamp += 1;
+        let exact_hit = self.exact_lru.get(&bucket).map(|e| (e.pts - clamped_t).abs());
+        let fresh_hit = self.fresh_lru.get(&bucket).map(|e| (e.pts - clamped_t).abs());
+        if let (Some(ee), Some(fe)) = (exact_hit, fresh_hit) {
+            if fe + 0.02 < ee {
+                if let Some(e) = self.fresh_lru.get_mut(&bucket) {
+                    e.last_used = self.use_stamp;
+                    self.stats.tier1_hits += 1;
+                    return Some(PreviewFrame {
+                        texture: e.texture.clone(),
+                        tier: PreviewTier::Fresh,
+                        pts: e.pts,
+                        size: e.size,
+                    });
+                }
+            }
+        }
         if let Some(e) = self.exact_lru.get_mut(&bucket) {
             e.last_used = self.use_stamp;
             self.stats.tier2_hits += 1;
@@ -1131,7 +1295,6 @@ impl ScrubPreviewManager {
                 size: e.size,
             });
         }
-        // Check adjacent fresh bucket before falling back to storyboard.
         for adj in [bucket - 1, bucket + 1] {
             if let Some(e) = self.fresh_lru.get(&adj) {
                 return Some(PreviewFrame {
@@ -1143,13 +1306,21 @@ impl ScrubPreviewManager {
             }
         }
 
-        let target_ms = (t.clamp(0.0, dur) * 1000.0).round() as u32;
-        if let Some((&pts_ms, tex)) = self
-            .storyboard
-            .range(..=target_ms)
-            .next_back()
-            .or_else(|| self.storyboard.iter().next())
-        {
+        let target_ms = (clamped_t * 1000.0).round() as u32;
+        let floor = self.storyboard.range(..=target_ms).next_back();
+        let ceil = self.storyboard.range(target_ms..).next();
+        let nearest = match (floor, ceil) {
+            (Some((&pm1, t1)), Some((&pm2, t2))) => {
+                if target_ms.saturating_sub(pm1) <= pm2.saturating_sub(target_ms) {
+                    Some((pm1, t1))
+                } else {
+                    Some((pm2, t2))
+                }
+            }
+            (Some((&pm, t)), None) | (None, Some((&pm, t))) => Some((pm, t)),
+            (None, None) => None,
+        };
+        if let Some((pts_ms, tex)) = nearest {
             self.stats.tier0_hits += 1;
             let sz = tex.resolution();
             return Some(PreviewFrame {
@@ -1164,8 +1335,8 @@ impl ScrubPreviewManager {
     }
 
     pub fn end_hover(&mut self) {
-        self.dwell_bucket = None;
-        self.last_tier2_req_bucket = None;
+        self.dwell_anchor = None;
+        self.last_tier2_req = None;
         self.tier2_slot.clear();
         self.kill_tier2();
     }
@@ -1195,6 +1366,7 @@ impl ScrubPreviewManager {
     pub fn shutdown(&mut self) {
         self.clear();
         self.tier0_sched.close();
+        self.mf_slot.close();
         self.tier1_slot.close();
         self.tier2_slot.close();
         for h in self.workers.drain(..) {
@@ -1209,12 +1381,134 @@ impl Drop for ScrubPreviewManager {
     }
 }
 
+fn mf_hover_worker_loop(
+    slot: Arc<LatestSlot<FreshJob>>,
+    generation: Arc<AtomicU64>,
+    mf_failed: Arc<AtomicU64>,
+    fallback_t1: Arc<LatestSlot<FreshJob>>,
+    fallback_t2: Arc<LatestSlot<FreshJob>>,
+    tx: Sender<ScrubEvent>,
+    ctx: egui::Context,
+) {
+    let _guard = MfThreadGuard::new().ok();
+    let mut cached_dec: Option<(u64, PathBuf, MfScrubDecoder, Instant)> = None;
+
+    while let Some(opt_job) = slot.take_blocking_timeout(Duration::from_secs(2)) {
+        let active_gen = generation.load(Ordering::Relaxed);
+        if let Some((cg, _, _, last_used)) = &cached_dec {
+            if *cg != active_gen || last_used.elapsed() > Duration::from_secs(MF_IDLE_DROP_SECS) {
+                cached_dec = None;
+            }
+        }
+        let Some(job) = opt_job else {
+            continue;
+        };
+        if generation.load(Ordering::Relaxed) != job.gen
+            || mf_failed.load(Ordering::Relaxed) == job.gen
+        {
+            continue;
+        }
+
+        let t0 = Instant::now();
+        let need_open = cached_dec
+            .as_ref()
+            .is_none_or(|(cg, cp, _, _)| *cg != job.gen || cp != &job.path);
+        if need_open {
+            cached_dec = None;
+            match MfScrubDecoder::open(&job.path) {
+                Ok(dec) => {
+                    cached_dec = Some((job.gen, job.path.clone(), dec, Instant::now()));
+                }
+                Err(_) => {
+                    mf_failed.store(job.gen, Ordering::Relaxed);
+                    let _ = tx.send(ScrubEvent::Engine {
+                        gen: job.gen,
+                        engine: "FFmpeg",
+                    });
+                    if job.exact {
+                        fallback_t2.post(job);
+                    } else {
+                        fallback_t1.post(job);
+                    }
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
+        }
+
+        let Some((_, _, dec, last_used)) = cached_dec.as_mut() else {
+            continue;
+        };
+        *last_used = Instant::now();
+
+        let cancel_check = || {
+            generation.load(Ordering::Relaxed) != job.gen || slot.has_pending()
+        };
+
+        match dec.decode_at(job.t, job.long_side, job.exact, &cancel_check) {
+            Ok(frame) => {
+                if generation.load(Ordering::Relaxed) != job.gen {
+                    continue;
+                }
+                let ci = ColorImage::from_rgb(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgb,
+                );
+                let tag = if job.exact { "t2" } else { "t1" };
+                let tex = ctx.load_texture(
+                    format!("scrub-mf-{tag}-{}-{}", job.gen, job.bucket),
+                    ci,
+                    TextureOptions::LINEAR,
+                );
+                if job.exact {
+                    let _ = tx.send(ScrubEvent::Tier2 {
+                        gen: job.gen,
+                        bucket: job.bucket,
+                        pts: frame.pts,
+                        texture: tex,
+                        size: [frame.width, frame.height],
+                        hdr_fallback: false,
+                    });
+                } else {
+                    let _ = tx.send(ScrubEvent::Tier1 {
+                        gen: job.gen,
+                        bucket: job.bucket,
+                        pts: frame.pts,
+                        texture: tex,
+                        size: [frame.width, frame.height],
+                        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                        hdr_fallback: false,
+                    });
+                }
+                ctx.request_repaint();
+            }
+            Err(e) if e == "canceled" => {}
+            Err(_) => {
+                cached_dec = None;
+                mf_failed.store(job.gen, Ordering::Relaxed);
+                let _ = tx.send(ScrubEvent::Engine {
+                    gen: job.gen,
+                    engine: "FFmpeg",
+                });
+                if job.exact {
+                    fallback_t2.post(job);
+                } else {
+                    fallback_t1.post(job);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_storyboard(
     gen: u64,
     gen_ref: Arc<AtomicU64>,
+    mf_failed: Arc<AtomicU64>,
     path: PathBuf,
     info: VideoInfo,
+    want_mf: bool,
     n: usize,
     dims: [u32; 2],
     cache_dir: Option<PathBuf>,
@@ -1239,7 +1533,6 @@ fn plan_storyboard(
         })
         .collect();
 
-    // Optional disk QOI hydration (disabled by default for privacy).
     let mut cached_buckets: HashSet<u32> = HashSet::new();
     if let Some(dir) = &cache_dir {
         if let Ok(entries) = fs::read_dir(dir) {
@@ -1254,7 +1547,7 @@ fn plan_storyboard(
                         .and_then(|s| s.to_str())
                         .and_then(|s| s.parse::<u32>().ok())
                     {
-                        if let Some((ci, _size)) = try_load_qoi_disk(dir, pts_ms) {
+                        if let Some((ci, _)) = try_load_qoi_disk(dir, pts_ms) {
                             let tex = ctx.load_texture(
                                 format!("scrub-t0-{gen}-{pts_ms}"),
                                 ci,
@@ -1275,7 +1568,90 @@ fn plan_storyboard(
         }
     }
 
-    // Batch 1 (first 32 anchors): probe real keyframe PTS + detect unindexed files.
+    // Fast in-process Media Foundation storyboard filling on Windows for SDR videos.
+    if want_mf && mf_failed.load(Ordering::Relaxed) != gen {
+        if let Ok(_guard) = MfThreadGuard::new() {
+            if let Ok(mut dec) = MfScrubDecoder::open(&path) {
+                let mut seen = cached_buckets.clone();
+                let mut count = seen.len();
+                let _ = tx.send(ScrubEvent::Tier0Total {
+                    gen,
+                    total: n.max(count),
+                    unindexed: false,
+                });
+                let mut failed_decode = false;
+                for &t in &anchors {
+                    let Some(_max_c) = sched.wait_allowed_for(gen) else {
+                        return;
+                    };
+                    if gen_ref.load(Ordering::Relaxed) != gen {
+                        return;
+                    }
+                    let cancel_check = || gen_ref.load(Ordering::Relaxed) != gen;
+                    match dec.decode_at(t, STORYBOARD_LONG_SIDE, false, &cancel_check) {
+                        Ok(frame) => {
+                            let pts_ms = (frame.pts.max(0.0) * 1000.0).round() as u32;
+                            if seen.insert(pts_ms / 150) {
+                                count += 1;
+                                if let Some(dir) = &cache_dir {
+                                    save_qoi_disk(
+                                        dir,
+                                        pts_ms,
+                                        frame.width,
+                                        frame.height,
+                                        &frame.rgb,
+                                    );
+                                }
+                                let ci = ColorImage::from_rgb(
+                                    [frame.width as usize, frame.height as usize],
+                                    &frame.rgb,
+                                );
+                                let tex = ctx.load_texture(
+                                    format!("scrub-t0-{gen}-{pts_ms}"),
+                                    ci,
+                                    TextureOptions::LINEAR,
+                                );
+                                let _ = tx.send(ScrubEvent::Tier0 {
+                                    gen,
+                                    pts_ms,
+                                    texture: tex,
+                                    hdr_fallback: false,
+                                });
+                                ctx.request_repaint();
+                            }
+                        }
+                        Err(_) => {
+                            failed_decode = true;
+                            break;
+                        }
+                    }
+                }
+                if !failed_decode {
+                    if gen_ref.load(Ordering::Relaxed) == gen {
+                        let _ = tx.send(ScrubEvent::Tier0Total {
+                            gen,
+                            total: count.max(1),
+                            unindexed: false,
+                        });
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+            }
+        }
+        mf_failed.store(gen, Ordering::Relaxed);
+        let _ = tx.send(ScrubEvent::Engine {
+            gen,
+            engine: "FFmpeg",
+        });
+        ctx.request_repaint();
+    }
+
+    if !ffmpeg::available() {
+        return;
+    }
+
+    // FFmpeg fallback path (HDR10 or unsupported MF container): probe keyframe map + schedule Tier-0 workers.
     let split = anchors.len().min(32);
     let batch1 = &anchors[..split];
     let t0 = Instant::now();
@@ -1742,18 +2118,22 @@ mod tests {
 
     #[test]
     fn storyboard_count_and_bucket_math() {
-        assert_eq!(storyboard_count(3600.0, StoryboardDensity::Standard), 256);
+        assert_eq!(storyboard_count(3600.0, StoryboardDensity::Standard), 96);
         assert_eq!(storyboard_count(180.0, StoryboardDensity::Standard), 32);
-        assert_eq!(storyboard_count(3600.0, StoryboardDensity::Compact), 64);
+        assert_eq!(storyboard_count(3600.0, StoryboardDensity::Compact), 48);
         assert_eq!(storyboard_count(0.0, StoryboardDensity::Standard), 0);
 
         let (b1, q1) = quantize_bucket(10.1, 3600.0, 900.0);
         let (b2, q2) = quantize_bucket(10.9, 3600.0, 900.0);
-        // Step is max(3600 / 900 = 4.0s, 0.25s) -> both 10.1 and 10.9 quantize to bucket 3 (12.0s)
         assert_eq!(b1, b2);
         assert!((q1 - q2).abs() < 1e-6);
 
-        assert_eq!(preview_dims(3840, 2160, 192), [192, 108]);
+        // Short clips support millisecond-scale (~16 ms) quantization precision.
+        let (ba, _) = quantize_bucket(1.000, 10.0, 900.0);
+        let (bb, _) = quantize_bucket(1.020, 10.0, 900.0);
+        assert_ne!(ba, bb);
+
+        assert_eq!(preview_dims(3840, 2160, 160), [160, 90]);
         assert_eq!(preview_dims(1080, 1920, 200), [112, 200]);
     }
 }

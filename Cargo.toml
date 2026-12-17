@@ -11,10 +11,10 @@ categories = ["multimedia", "gui"]
 publish = false
 
 # PRIVACY: this crate intentionally depends on ZERO Rust networking crates
-# (no reqwest / hyper / ureq / curl / tokio-net). Media viewing runs 100%
-# offline with ONNX telemetry disabled; optional AI super-resolution `.onnx`
-# weights are fetched via system `curl` only if the user enables Option 2
-# in Settings and are verified against pinned SHA-256 hashes.
+# (no reqwest / hyper / ureq / curl / tokio-net) and ZERO AI runtime / download
+# dependencies. All image decoding, OpenGL 3.3 presentation, GPU video
+# restoration, and Windows Media Foundation frame scrubbing run 100% locally
+# and offline with zero model downloads or network calls.
 
 [lib]
 name = "fuw_media_reproducer"
@@ -36,12 +36,16 @@ walkdir = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 kamadak-exif = "0.6"
 moxcms = "0.8"
-sha2 = "0.10"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs"] }
 
 [target.'cfg(windows)'.dependencies]
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "directml"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Graphics_Dwm"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+] }
 raw-window-handle = "0.6"
 
 [profile.release]
