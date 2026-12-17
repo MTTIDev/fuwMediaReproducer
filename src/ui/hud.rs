@@ -65,6 +65,7 @@ pub struct HudActions {
     pub rotate_delta: i8,
     pub toggle_filter_mode: bool,
     pub save_frame_png: bool,
+    pub bar_rect: Option<Rect>,
 }
 
 fn resolve_floating_pos(
@@ -81,6 +82,97 @@ fn resolve_floating_pos(
         canvas_rect.left() + margin + avail_x * nx.clamp(0.0, 1.0),
         canvas_rect.top() + margin + avail_y * ny.clamp(0.0, 1.0),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_top_pill_grab(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    p: &theme::ThemePalette,
+    grab_w: f32,
+    canvas_rect: Rect,
+    bar_sz: Vec2,
+    bar_pos: Pos2,
+    norm_pos: &mut Option<[f32; 2]>,
+    act: &mut HudActions,
+) {
+    let (top_drag_r, top_drag_resp) =
+        ui.allocate_exact_size(vec2(grab_w.max(80.0), 7.0), Sense::click_and_drag());
+    if top_drag_resp.hovered() || top_drag_resp.dragged() {
+        ctx.set_cursor_icon(if top_drag_resp.dragged() {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        });
+        let pill = Rect::from_center_size(top_drag_r.center(), vec2(44.0, 3.5));
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(2), p.hairline_strong);
+    } else {
+        let pill = Rect::from_center_size(top_drag_r.center(), vec2(32.0, 2.5));
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(2), p.hairline);
+    }
+    if top_drag_resp.dragged_by(PointerButton::Primary) {
+        let d = top_drag_resp.drag_delta();
+        if d != Vec2::ZERO {
+            *norm_pos = Some(drag_to_norm_pos(canvas_rect, bar_sz, bar_pos, d));
+        }
+        act.interact_active = true;
+    }
+    if top_drag_resp.drag_stopped() {
+        act.settings_changed = true;
+    }
+    if top_drag_resp.double_clicked() {
+        *norm_pos = None;
+        act.settings_changed = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_side_grip(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    p: &theme::ThemePalette,
+    tip: &str,
+    canvas_rect: Rect,
+    bar_sz: Vec2,
+    bar_pos: Pos2,
+    norm_pos: &mut Option<[f32; 2]>,
+    act: &mut HudActions,
+) {
+    let (grip_r, grip_resp) = ui.allocate_exact_size(vec2(18.0, 30.0), Sense::click_and_drag());
+    if grip_resp.hovered() || grip_resp.dragged() {
+        ctx.set_cursor_icon(if grip_resp.dragged() {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        });
+    }
+    theme::paint_icon(
+        ui.painter(),
+        Rect::from_center_size(grip_r.center(), vec2(14.0, 14.0)),
+        Icon::Grip,
+        if grip_resp.hovered() || grip_resp.dragged() {
+            p.text_hi
+        } else {
+            p.text_lo
+        },
+    );
+    if grip_resp.dragged_by(PointerButton::Primary) {
+        let d = grip_resp.drag_delta();
+        if d != Vec2::ZERO {
+            *norm_pos = Some(drag_to_norm_pos(canvas_rect, bar_sz, bar_pos, d));
+        }
+        act.interact_active = true;
+    }
+    if grip_resp.drag_stopped() {
+        act.settings_changed = true;
+    }
+    if grip_resp.double_clicked() {
+        *norm_pos = None;
+        act.settings_changed = true;
+    }
+    grip_resp.on_hover_text(tip);
 }
 
 fn drag_to_norm_pos(
@@ -272,38 +364,17 @@ pub fn render_video_hud(ctx: &egui::Context, state: &mut HudState<'_>) -> HudAct
             ui.multiply_opacity(effective_alpha);
 
             theme::glass_frame(theme::R_HUD).show(ui, |ui| {
-                // Top-edge subtle pill grab strip for moving the bar
-                let (top_drag_r, top_drag_resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::click_and_drag());
-                if top_drag_resp.hovered() || top_drag_resp.dragged() {
-                    ctx.set_cursor_icon(if top_drag_resp.dragged() {
-                        CursorIcon::Grabbing
-                    } else {
-                        CursorIcon::Grab
-                    });
-                    let pill = Rect::from_center_size(top_drag_r.center(), vec2(44.0, 3.5));
-                    ui.painter()
-                        .rect_filled(pill, CornerRadius::same(2), p.hairline_strong);
-                } else {
-                    let pill = Rect::from_center_size(top_drag_r.center(), vec2(32.0, 2.5));
-                    ui.painter()
-                        .rect_filled(pill, CornerRadius::same(2), p.hairline);
-                }
-                if top_drag_resp.dragged_by(PointerButton::Primary) {
-                    let d = top_drag_resp.drag_delta();
-                    if d != Vec2::ZERO {
-                        state.settings.video_hud_pos =
-                            Some(drag_to_norm_pos(state.canvas_rect, prev_sz, hud_pos, d));
-                    }
-                    act.interact_active = true;
-                }
-                if top_drag_resp.drag_stopped() {
-                    act.settings_changed = true;
-                }
-                if top_drag_resp.double_clicked() {
-                    state.settings.video_hud_pos = None;
-                    act.settings_changed = true;
-                }
+                render_top_pill_grab(
+                    ui,
+                    ctx,
+                    p,
+                    ui.available_width(),
+                    state.canvas_rect,
+                    prev_sz,
+                    hud_pos,
+                    &mut state.settings.video_hud_pos,
+                    &mut act,
+                );
 
                 // Row 1: Elapsed · Seek bar · Total / Remaining
                 let dur = state.duration.max(0.01);
@@ -414,42 +485,17 @@ pub fn render_video_hud(ctx: &egui::Context, state: &mut HudState<'_>) -> HudAct
                     ui.set_min_height(36.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
 
-                    // Explicit 6-dot drag grip
-                    let (grip_r, grip_resp) =
-                        ui.allocate_exact_size(vec2(20.0, 32.0), Sense::click_and_drag());
-                    if grip_resp.hovered() || grip_resp.dragged() {
-                        ctx.set_cursor_icon(if grip_resp.dragged() {
-                            CursorIcon::Grabbing
-                        } else {
-                            CursorIcon::Grab
-                        });
-                    }
-                    theme::paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(grip_r.center(), vec2(15.0, 15.0)),
-                        Icon::Grip,
-                        if grip_resp.hovered() || grip_resp.dragged() {
-                            p.text_hi
-                        } else {
-                            p.text_lo
-                        },
+                    render_side_grip(
+                        ui,
+                        ctx,
+                        p,
+                        t.hud_drag_tip,
+                        state.canvas_rect,
+                        prev_sz,
+                        hud_pos,
+                        &mut state.settings.video_hud_pos,
+                        &mut act,
                     );
-                    if grip_resp.dragged_by(PointerButton::Primary) {
-                        let d = grip_resp.drag_delta();
-                        if d != Vec2::ZERO {
-                            state.settings.video_hud_pos =
-                                Some(drag_to_norm_pos(state.canvas_rect, prev_sz, hud_pos, d));
-                        }
-                        act.interact_active = true;
-                    }
-                    if grip_resp.drag_stopped() {
-                        act.settings_changed = true;
-                    }
-                    if grip_resp.double_clicked() {
-                        state.settings.video_hud_pos = None;
-                        act.settings_changed = true;
-                    }
-                    grip_resp.on_hover_text(t.hud_drag_tip);
 
                     let (play_r, play_resp) =
                         ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
@@ -549,6 +595,10 @@ pub fn render_video_hud(ctx: &egui::Context, state: &mut HudState<'_>) -> HudAct
                                     ))
                                     .clicked()
                                 {
+                                    *state.filter_mode = match *state.filter_mode {
+                                        FilterMode::SharpLanczos => FilterMode::PixelNearest,
+                                        FilterMode::PixelNearest => FilterMode::SharpLanczos,
+                                    };
                                     act.toggle_filter_mode = true;
                                 }
                                 ui.separator();
@@ -703,7 +753,8 @@ pub fn render_video_hud(ctx: &egui::Context, state: &mut HudState<'_>) -> HudAct
     act
 }
 
-/// Draggable floating glass toolbar for image viewing (`⋮⋮  –  Fit  +  1:1  ↺  ↻  ⋯`).
+/// Centered minimal draggable floating glass toolbar for image viewing,
+/// sharing the same visual grammar as the Video HUD (`⋮⋮  –  Fit  +  1:1  |  ↺  ↻  💾  ⋯  ⛶`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_image_toolbar(
     ctx: &egui::Context,
@@ -713,6 +764,8 @@ pub fn render_image_toolbar(
     lang: Language,
     zoom_mode: ZoomMode,
     phys_scale: f32,
+    fullscreen: bool,
+    is_one_to_one: bool,
     filter_mode: &mut FilterMode,
     settings: &mut AppSettings,
 ) -> HudActions {
@@ -725,8 +778,8 @@ pub fn render_image_toolbar(
     let size_id = Id::unique("studio_image_toolbar_size");
     let prev_sz: Vec2 = ctx
         .data(|d| d.get_temp(size_id))
-        .unwrap_or_else(|| vec2(300.0, 44.0));
-    let bar_pos = resolve_floating_pos(canvas_rect, prev_sz, settings.image_hud_pos, [1.0, 1.0]);
+        .unwrap_or_else(|| vec2(380.0, 52.0));
+    let bar_pos = resolve_floating_pos(canvas_rect, prev_sz, settings.image_hud_pos, [0.5, 1.0]);
 
     let area_resp = egui::Area::new(Id::unique("studio_image_toolbar"))
         .order(Order::Middle)
@@ -734,46 +787,34 @@ pub fn render_image_toolbar(
         .show(ctx, |ui| {
             ui.multiply_opacity(alpha);
             theme::glass_frame(theme::R_HUD).show(ui, |ui| {
-                ui.set_min_height(30.0);
+                let grab_w = (prev_sz.x - 26.0).clamp(180.0, 520.0);
+                render_top_pill_grab(
+                    ui,
+                    ctx,
+                    p,
+                    grab_w,
+                    canvas_rect,
+                    prev_sz,
+                    bar_pos,
+                    &mut settings.image_hud_pos,
+                    &mut act,
+                );
+
                 ui.horizontal(|ui| {
+                    ui.set_min_height(34.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
 
-                    // Left drag grip (drag to move bar anywhere, double-click to reset)
-                    let (grip_r, grip_resp) =
-                        ui.allocate_exact_size(vec2(18.0, 28.0), Sense::click_and_drag());
-                    if grip_resp.hovered() || grip_resp.dragged() {
-                        ctx.set_cursor_icon(if grip_resp.dragged() {
-                            CursorIcon::Grabbing
-                        } else {
-                            CursorIcon::Grab
-                        });
-                    }
-                    theme::paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(grip_r.center(), vec2(14.0, 14.0)),
-                        Icon::Grip,
-                        if grip_resp.hovered() || grip_resp.dragged() {
-                            p.text_hi
-                        } else {
-                            p.text_lo
-                        },
+                    render_side_grip(
+                        ui,
+                        ctx,
+                        p,
+                        t.hud_drag_tip,
+                        canvas_rect,
+                        prev_sz,
+                        bar_pos,
+                        &mut settings.image_hud_pos,
+                        &mut act,
                     );
-                    if grip_resp.dragged_by(PointerButton::Primary) {
-                        let d = grip_resp.drag_delta();
-                        if d != Vec2::ZERO {
-                            settings.image_hud_pos =
-                                Some(drag_to_norm_pos(canvas_rect, prev_sz, bar_pos, d));
-                        }
-                        act.interact_active = true;
-                    }
-                    if grip_resp.drag_stopped() {
-                        act.settings_changed = true;
-                    }
-                    if grip_resp.double_clicked() {
-                        settings.image_hud_pos = None;
-                        act.settings_changed = true;
-                    }
-                    grip_resp.on_hover_text(t.hud_drag_tip);
 
                     if icon_button(ui, Icon::ZoomOut, t.zoom_out_tip, false).clicked() {
                         act.zoom_delta = Some(0.8);
@@ -789,8 +830,10 @@ pub fn render_image_toolbar(
                                     .font(theme::font_mono(12.0))
                                     .color(p.text_hi),
                             )
+                            .min_size(vec2(52.0, 28.0))
                             .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(theme::R_CTRL)),
                         )
                         .on_hover_text(t.fit_tip);
                     if fit_resp.hovered() {
@@ -802,18 +845,37 @@ pub fn render_image_toolbar(
                     if icon_button(ui, Icon::ZoomIn, t.zoom_in_tip, false).clicked() {
                         act.zoom_delta = Some(1.25);
                     }
-
-                    if icon_button(ui, Icon::ZoomOneToOne, t.actual_size_tip, false).clicked() {
+                    if icon_button(ui, Icon::ZoomOneToOne, t.actual_size_tip, is_one_to_one).clicked()
+                    {
                         act.zoom_1_to_1 = true;
                     }
+
+                    // Minimal vertical separator between Zoom controls and Transform/View controls
+                    let (sep_r, _) = ui.allocate_exact_size(vec2(6.0, 20.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            pos2(sep_r.center().x, sep_r.top() + 1.0),
+                            pos2(sep_r.center().x, sep_r.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.0, p.hairline),
+                    );
+
                     if icon_button(ui, Icon::RotateCcw, t.rot_ccw_tip, false).clicked() {
                         act.rotate_delta = -1;
                     }
                     if icon_button(ui, Icon::RotateCw, t.rot_cw_tip, false).clicked() {
                         act.rotate_delta = 1;
                     }
+                    if icon_button(ui, Icon::Save, t.save_frame_png, false).clicked() {
+                        act.save_frame_png = true;
+                    }
 
-                    let chev_resp = icon_button(ui, Icon::More, t.more_tip, false);
+                    let chev_resp = icon_button(
+                        ui,
+                        Icon::More,
+                        t.more_tip,
+                        *filter_mode == FilterMode::PixelNearest,
+                    );
                     Popup::from_toggle_button_response(&chev_resp)
                         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .frame(theme::popover_frame())
@@ -839,16 +901,23 @@ pub fn render_image_toolbar(
                                 *filter_mode = FilterMode::PixelNearest;
                                 act.toggle_filter_mode = true;
                             }
-                            ui.separator();
-                            if ui.button(t.save_frame_png).clicked() {
-                                act.save_frame_png = true;
-                            }
                         });
+
+                    let fs_icon = if fullscreen {
+                        Icon::ExitFullscreen
+                    } else {
+                        Icon::Fullscreen
+                    };
+                    if icon_button(ui, fs_icon, t.fullscreen_tip, fullscreen).clicked() {
+                        act.toggle_fullscreen = true;
+                    }
                 });
             });
         });
 
-    ctx.data_mut(|d| d.insert_temp(size_id, area_resp.response.rect.size()));
+    let rect = area_resp.response.rect;
+    ctx.data_mut(|d| d.insert_temp(size_id, rect.size()));
+    act.bar_rect = Some(rect);
 
     if area_resp.response.hovered() || Popup::is_any_open(ctx) {
         act.interact_active = true;

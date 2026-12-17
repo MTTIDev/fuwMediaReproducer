@@ -497,6 +497,43 @@ mod win_reg {
             r"Software\fuwMediaReproducer\Capabilities",
         )?;
 
+        // Clean up / redirect legacy pre-rename LumenView associations so Windows UserChoiceLatest
+        // cannot launch any stale lumenview.exe prototype on double-click.
+        for legacy_prog in [
+            r"Software\Classes\LumenView.Image",
+            r"Software\Classes\LumenView.Video",
+        ] {
+            if read_reg_str(&format!(r"{legacy_prog}\shell\open\command"), "").is_some() {
+                set_reg_str(&format!(r"{legacy_prog}\DefaultIcon"), "", &icon_val)?;
+                set_reg_str(&format!(r"{legacy_prog}\shell\open\command"), "", &open_cmd)?;
+            }
+        }
+        if read_reg_str(r"Software\Classes\Applications\lumenview.exe\shell\open\command", "").is_some() {
+            set_reg_str(
+                r"Software\Classes\Applications\lumenview.exe",
+                "FriendlyAppName",
+                "fuwMediaReproducer",
+            )?;
+            set_reg_str(
+                r"Software\Classes\Applications\lumenview.exe\DefaultIcon",
+                "",
+                &icon_val,
+            )?;
+            set_reg_str(
+                r"Software\Classes\Applications\lumenview.exe\shell\open\command",
+                "",
+                &open_cmd,
+            )?;
+        }
+        delete_reg_value(r"Software\RegisteredApplications", "LumenView");
+        delete_reg_tree(r"Software\LumenView");
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let stale_dir = PathBuf::from(local).join("LumenView");
+            if stale_dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&stale_dir);
+            }
+        }
+
         // 4. Uninstall entry + Start Menu shortcut
         let uninstall_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer";
         set_reg_str(uninstall_key, "DisplayName", "fuwMediaReproducer")?;
@@ -536,6 +573,9 @@ mod win_reg {
         delete_reg_tree(r"Software\Classes\fuwMediaReproducer.Image");
         delete_reg_tree(r"Software\Classes\fuwMediaReproducer.Video");
         delete_reg_tree(r"Software\Classes\Applications\fuwMediaReproducer.exe");
+        delete_reg_tree(r"Software\Classes\LumenView.Image");
+        delete_reg_tree(r"Software\Classes\LumenView.Video");
+        delete_reg_tree(r"Software\Classes\Applications\lumenview.exe");
         delete_reg_tree(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer");
 
         for (exts, prog_id) in [

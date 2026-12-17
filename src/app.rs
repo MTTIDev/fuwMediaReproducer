@@ -22,7 +22,9 @@ use crate::media::{
     ScanResult, SortKey, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 use crate::scrub_preview::{PreviewFrame, ScrubPreviewManager};
-use crate::settings::{AppSettings, ThemeMode, VideoEnhanceMode};
+use crate::settings::{
+    AppSettings, ImageFilterPref, ImageOpenZoom, ThemeMode, VideoEnhanceMode,
+};
 use crate::theme::{self, Icon};
 use crate::thumbnails::ThumbnailManager;
 use crate::ui::empty_state;
@@ -104,6 +106,7 @@ pub struct FuwApp {
     gl_renderer: Option<Arc<Mutex<MediaGlRenderer>>>,
     pending_gl_release_image: bool,
     pending_gl_release_video: bool,
+    pending_apply_open_zoom: bool,
     fallback_tex: Option<(u64, egui::TextureHandle)>,
     filter_mode: FilterMode,
     anim_started: Instant,
@@ -220,7 +223,7 @@ impl FuwApp {
             focus_search_next: false,
 
             view_mode: ViewMode::Viewer,
-            show_filmstrip: true,
+            show_filmstrip: settings.show_filmstrip,
             show_info: false,
             show_settings: false,
             show_setup_modal,
@@ -228,6 +231,11 @@ impl FuwApp {
             settings_tab: SettingsTab::General,
             fullscreen: false,
 
+            slideshow_secs: settings.slideshow_secs,
+            filter_mode: match settings.image_filter {
+                ImageFilterPref::SharpLanczos => FilterMode::SharpLanczos,
+                ImageFilterPref::PixelNearest => FilterMode::PixelNearest,
+            },
             settings,
             scrub_preview,
 
@@ -249,8 +257,8 @@ impl FuwApp {
             gl_renderer,
             pending_gl_release_image: false,
             pending_gl_release_video: false,
+            pending_apply_open_zoom: true,
             fallback_tex: None,
-            filter_mode: FilterMode::SharpLanczos,
             anim_started: Instant::now(),
             exif_cache: None,
 
@@ -278,7 +286,6 @@ impl FuwApp {
             filmstrip_scroll_to_selected: false,
 
             slideshow: false,
-            slideshow_secs: 4,
             slideshow_tick: Instant::now(),
 
             pending_delete: None,
@@ -415,6 +422,7 @@ impl FuwApp {
             self.jump_input = String::from("1");
             self.filmstrip_scroll_to_selected = true;
             self.viewport.reset_all();
+            self.pending_apply_open_zoom = true;
             self.anim_started = Instant::now();
             self.exif_cache = None;
             self.fallback_tex = None;
@@ -423,6 +431,10 @@ impl FuwApp {
             match kind {
                 MediaKind::Image => {
                     self.pending_gl_release_video = true;
+                    self.filter_mode = match self.settings.image_filter {
+                        ImageFilterPref::SharpLanczos => FilterMode::SharpLanczos,
+                        ImageFilterPref::PixelNearest => FilterMode::PixelNearest,
+                    };
                     let waiting_early = self
                         .early_img_rx
                         .as_ref()
@@ -587,6 +599,7 @@ impl FuwApp {
 
         self.active_path = Some(new_path.clone());
         self.viewport.reset_all();
+        self.pending_apply_open_zoom = true;
         self.anim_started = Instant::now();
         self.exif_cache = None;
         self.fallback_tex = None;
@@ -595,6 +608,10 @@ impl FuwApp {
         match kind {
             MediaKind::Image => {
                 self.pending_gl_release_video = true;
+                self.filter_mode = match self.settings.image_filter {
+                    ImageFilterPref::SharpLanczos => FilterMode::SharpLanczos,
+                    ImageFilterPref::PixelNearest => FilterMode::PixelNearest,
+                };
                 let neighbors = self.neighbor_image_paths(idx);
                 self.image_loader.request(&new_path, &neighbors);
             }
@@ -1094,6 +1111,8 @@ impl FuwApp {
         }
         if toggle_strip {
             self.show_filmstrip = !self.show_filmstrip;
+            self.settings.show_filmstrip = self.show_filmstrip;
+            self.settings.save();
         }
         if toggle_info {
             self.show_info = !self.show_info;
@@ -1175,6 +1194,13 @@ impl FuwApp {
                     FilterMode::SharpLanczos => FilterMode::PixelNearest,
                     FilterMode::PixelNearest => FilterMode::SharpLanczos,
                 };
+                if self.current_item().is_some_and(|i| i.is_image()) {
+                    self.settings.image_filter = match self.filter_mode {
+                        FilterMode::SharpLanczos => ImageFilterPref::SharpLanczos,
+                        FilterMode::PixelNearest => ImageFilterPref::PixelNearest,
+                    };
+                    self.settings.save();
+                }
                 let t = self.lang.t();
                 self.toasts.push(
                     format!("{}: {}", t.filter_prefix, self.filter_mode.description(self.lang)),
@@ -1375,6 +1401,13 @@ impl FuwApp {
             self.viewport.rotate_ccw();
         }
         if act.toggle_filter_mode {
+            if self.current_item().is_some_and(|i| i.is_image()) {
+                self.settings.image_filter = match self.filter_mode {
+                    FilterMode::SharpLanczos => ImageFilterPref::SharpLanczos,
+                    FilterMode::PixelNearest => ImageFilterPref::PixelNearest,
+                };
+                self.settings.save();
+            }
             let t = self.lang.t();
             self.toasts.push(
                 format!("{}: {}", t.filter_prefix, self.filter_mode.description(self.lang)),
@@ -1508,6 +1541,18 @@ impl FuwApp {
             let content = match &media {
                 ActiveMedia::Image { size, .. } | ActiveMedia::Video { size, .. } => *size,
             };
+            if self.pending_apply_open_zoom {
+                self.pending_apply_open_zoom = false;
+                if item.is_image() && self.settings.image_open_zoom == ImageOpenZoom::ActualSize {
+                    self.viewport.set_physical_zoom(
+                        1.0,
+                        content,
+                        canvas_rect.size(),
+                        allow_upscale,
+                        ppp,
+                    );
+                }
+            }
             self.viewport
                 .clamp_pan(content, canvas_rect.size(), allow_upscale, ppp);
 
@@ -1911,7 +1956,8 @@ impl FuwApp {
                 self.apply_hud_actions(hud_act, ctx);
             }
         } else {
-            // Image draggable floating glass toolbar
+            // Centered minimal draggable floating glass toolbar for images
+            let is_one_to_one = !self.viewport.is_fit() && (image_phys_scale - 1.0).abs() < 0.02;
             let img_act = hud::render_image_toolbar(
                 ctx,
                 canvas_rect,
@@ -1920,6 +1966,8 @@ impl FuwApp {
                 self.lang,
                 self.viewport.mode,
                 image_phys_scale,
+                self.fullscreen,
+                is_one_to_one,
                 &mut self.filter_mode,
                 &mut self.settings,
             );
@@ -1956,14 +2004,22 @@ impl FuwApp {
             self.setup_modal_state = SetupModalState::Prompt;
             self.show_setup_modal = true;
         }
-        if act.settings_changed && !act.theme_changed {
-            if self.settings.video_enhance_mode != VideoEnhanceMode::Off {
-                self.filter_mode = FilterMode::SharpLanczos;
+        if act.settings_changed {
+            self.show_filmstrip = self.settings.show_filmstrip;
+            self.slideshow_secs = self.settings.slideshow_secs;
+            if self.current_item().is_some_and(|i| i.is_video()) {
+                if self.settings.video_enhance_mode != VideoEnhanceMode::Off {
+                    self.filter_mode = FilterMode::SharpLanczos;
+                }
+            } else {
+                self.filter_mode = match self.settings.image_filter {
+                    ImageFilterPref::SharpLanczos => FilterMode::SharpLanczos,
+                    ImageFilterPref::PixelNearest => FilterMode::PixelNearest,
+                };
             }
-            self.settings.save();
-        } else if act.settings_changed && self.settings.video_enhance_mode != VideoEnhanceMode::Off
-        {
-            self.filter_mode = FilterMode::SharpLanczos;
+            if !act.theme_changed {
+                self.settings.save();
+            }
         }
         if act.scrub_changed {
             if let Some(vp) = &self.video_player {
@@ -2116,6 +2172,8 @@ impl eframe::App for FuwApp {
 
         let t = self.lang.t();
         if !self.fullscreen {
+            let prev_strip = self.show_filmstrip;
+            let prev_slide_secs = self.slideshow_secs;
             let mut tb_state = TopBarState {
                 lang: self.lang,
                 t: &t,
@@ -2142,6 +2200,11 @@ impl eframe::App for FuwApp {
                 has_current: cur_item_opt.is_some(),
             };
             let tb_act = top_bar::render_top_bar(ui, &ctx, &mut tb_state);
+            if self.show_filmstrip != prev_strip || self.slideshow_secs != prev_slide_secs {
+                self.settings.show_filmstrip = self.show_filmstrip;
+                self.settings.slideshow_secs = self.slideshow_secs;
+                self.settings.save();
+            }
             self.apply_top_bar_actions(tb_act, &ctx);
 
             if self.view_mode == ViewMode::Viewer
@@ -2279,6 +2342,8 @@ impl eframe::App for FuwApp {
 
         // Fullscreen floating auto-hiding overlays
         if self.fullscreen {
+            let prev_strip = self.show_filmstrip;
+            let prev_slide_secs = self.slideshow_secs;
             let mut tb_state = TopBarState {
                 lang: self.lang,
                 t: &t,
@@ -2305,6 +2370,11 @@ impl eframe::App for FuwApp {
                 has_current: cur_item_opt.is_some(),
             };
             let tb_act = top_bar::render_fullscreen_top_overlay(&ctx, fs_alpha, &mut tb_state);
+            if self.show_filmstrip != prev_strip || self.slideshow_secs != prev_slide_secs {
+                self.settings.show_filmstrip = self.show_filmstrip;
+                self.settings.slideshow_secs = self.slideshow_secs;
+                self.settings.save();
+            }
             self.apply_top_bar_actions(tb_act, &ctx);
 
             if self.view_mode == ViewMode::Viewer

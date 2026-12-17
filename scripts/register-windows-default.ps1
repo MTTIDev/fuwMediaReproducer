@@ -57,6 +57,10 @@ $staleDml = Join-Path $installDir "DirectML.dll"
 if (Test-Path -LiteralPath $staleDml) {
     Remove-Item -LiteralPath $staleDml -Force -ErrorAction SilentlyContinue
 }
+$staleLumenDir = Join-Path $env:LOCALAPPDATA "LumenView"
+if (Test-Path -LiteralPath $staleLumenDir) {
+    Remove-Item -LiteralPath $staleLumenDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 $uninstallScriptSrc = Join-Path $PSScriptRoot "unregister-windows-default.ps1"
 $uninstallScriptDst = Join-Path $installDir "unregister-windows-default.ps1"
 if (Test-Path -LiteralPath $uninstallScriptSrc) {
@@ -163,6 +167,23 @@ foreach ($group in $extGroups) {
 
 Set-RegString "Software\RegisteredApplications" "fuwMediaReproducer" "Software\fuwMediaReproducer\Capabilities"
 
+# 3b. Redirect legacy pre-rename LumenView associations so Windows 11 UserChoiceLatest
+# entries pointing to lumenview.exe / LumenView.* launch the current fuwMediaReproducer.exe.
+$hkcu.DeleteValue("Software\RegisteredApplications\LumenView", $false) 2>$null
+foreach ($legacyKey in @("Software\Classes\LumenView.Image", "Software\Classes\LumenView.Video")) {
+    if ($null -ne ($k = $hkcu.OpenSubKey($legacyKey, $false))) {
+        $k.Dispose()
+        Set-RegString "$legacyKey\DefaultIcon" "" $iconVal
+        Set-RegString "$legacyKey\shell\open\command" "" $openCmd
+    }
+}
+if ($null -ne ($k = $hkcu.OpenSubKey("Software\Classes\Applications\lumenview.exe", $false))) {
+    $k.Dispose()
+    Set-RegString "Software\Classes\Applications\lumenview.exe" "FriendlyAppName" "fuwMediaReproducer"
+    Set-RegString "Software\Classes\Applications\lumenview.exe\DefaultIcon" "" $iconVal
+    Set-RegString "Software\Classes\Applications\lumenview.exe\shell\open\command" "" $openCmd
+}
+
 # 4. Start Menu shortcut & Installed Apps entry
 $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 New-Item -ItemType Directory -Path $startMenuDir -Force | Out-Null
@@ -178,7 +199,7 @@ $shortcut.Save()
 $uninstallKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall\fuwMediaReproducer"
 $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$uninstallScriptDst`""
 Set-RegString $uninstallKey "DisplayName" "fuwMediaReproducer"
-Set-RegString $uninstallKey "DisplayVersion" "1.0.0"
+Set-RegString $uninstallKey "DisplayVersion" "1.0.1"
 Set-RegString $uninstallKey "Publisher" "Mario Onetti"
 Set-RegString $uninstallKey "DisplayIcon" $installExe
 Set-RegString $uninstallKey "InstallLocation" $installDir

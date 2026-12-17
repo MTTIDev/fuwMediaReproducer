@@ -7,10 +7,12 @@ use eframe::egui::{
     pos2, vec2, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2,
 };
 
+use fuw_media_reproducer::gl_renderer::FilterMode;
 use fuw_media_reproducer::i18n::Language;
 use fuw_media_reproducer::media::{MediaItem, MediaKind};
 use fuw_media_reproducer::settings::{AppSettings, ThemeMode, VideoEnhanceMode};
 use fuw_media_reproducer::theme::{self, Icon};
+use fuw_media_reproducer::ui::hud::render_image_toolbar;
 use fuw_media_reproducer::ui::settings::{
     render_delete_modal, render_settings_modal, DeleteConfirmOutcome, SettingsActions,
     SettingsLayoutMetrics,
@@ -19,6 +21,7 @@ use fuw_media_reproducer::ui::setup_modal::{
     render_setup_modal, SetupModalAction, SetupModalLayoutMetrics, SetupModalState,
 };
 use fuw_media_reproducer::ui::SettingsTab;
+use fuw_media_reproducer::viewport::ZoomMode;
 
 static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -283,7 +286,7 @@ fn settings_modal_layout_invariants_all_tabs_langs_themes_and_sizes() {
         for lang in [Language::En, Language::Es] {
             for size in [[760.0_f32, 480.0], [1280.0, 800.0], [1920.0, 1080.0]] {
                 for tab in SettingsTab::ALL {
-                    let enhance_modes: &[VideoEnhanceMode] = if tab == SettingsTab::VideoEnhance {
+                    let enhance_modes: &[VideoEnhanceMode] = if tab == SettingsTab::Video {
                         &[VideoEnhanceMode::Off, VideoEnhanceMode::GpuRestore]
                     } else {
                         &[VideoEnhanceMode::Off]
@@ -432,7 +435,7 @@ fn settings_modal_layout_invariants_all_tabs_langs_themes_and_sizes() {
 
                         assert_no_text_overlap(&modal_texts, &scope);
 
-                        if tab == SettingsTab::VideoEnhance {
+                        if tab == SettingsTab::Video {
                             let heading_count = modal_texts
                                 .iter()
                                 .filter(|dt| dt.text == t.settings_video_heading)
@@ -840,4 +843,62 @@ fn setup_modal_interactive_buttons() {
         let _ = take_shapes(out);
     }
     assert!(got_dismiss, "secondary button click should emit Dismiss");
+}
+
+#[test]
+fn image_toolbar_is_centered_minimal_and_consistent_across_themes() {
+    let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for theme_mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for lang in [Language::En, Language::Es] {
+            for size in [[760.0_f32, 480.0], [1280.0, 800.0]] {
+                let ctx = egui::Context::default();
+                theme::apply_theme(&ctx, theme_mode);
+                let t = lang.t();
+                let mut settings = AppSettings::default();
+                let mut filter_mode = FilterMode::SharpLanczos;
+                let canvas = Rect::from_min_max(pos2(0.0, 44.0), pos2(size[0], size[1] - 74.0));
+                let mut bar_rect = None;
+                let mut last_shapes = Vec::new();
+
+                for i in 0..3 {
+                    let out = ctx.run_ui(raw_input_for(size, i as f64 * 0.016, Vec::new()), |ui| {
+                        egui::CentralPanel::default().show(ui, |_| {});
+                        let act = render_image_toolbar(
+                            ui.ctx(),
+                            canvas,
+                            1.0,
+                            &t,
+                            lang,
+                            ZoomMode::Fit,
+                            1.0,
+                            false,
+                            false,
+                            &mut filter_mode,
+                            &mut settings,
+                        );
+                        bar_rect = act.bar_rect;
+                    });
+                    last_shapes = take_shapes(out);
+                }
+
+                let scope = format!("img_bar/{theme_mode:?}/{lang:?}/{}x{}", size[0], size[1]);
+                let rect = bar_rect.unwrap_or_else(|| panic!("[{scope}] missing bar_rect"));
+                assert!(
+                    canvas.expand(2.0).contains_rect(rect),
+                    "[{scope}] toolbar escaped canvas: {rect:?} vs {canvas:?}"
+                );
+                assert!(
+                    (rect.center().x - canvas.center().x).abs() <= 24.0,
+                    "[{scope}] image toolbar not horizontally centered: {rect:?} vs {:?}",
+                    canvas.center().x
+                );
+                assert!(
+                    rect.width() <= 460.0 && rect.height() <= 68.0,
+                    "[{scope}] image toolbar not minimal: {rect:?}"
+                );
+                let texts = collect_texts(&last_shapes);
+                assert_no_text_overlap(&texts, &scope);
+            }
+        }
+    }
 }

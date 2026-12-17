@@ -22,8 +22,8 @@ pub enum ViewMode {
 pub enum SettingsTab {
     #[default]
     General,
-    PlaybackScrub,
-    VideoEnhance,
+    Images,
+    Video,
     Shortcuts,
     Privacy,
 }
@@ -31,8 +31,8 @@ pub enum SettingsTab {
 impl SettingsTab {
     pub const ALL: [SettingsTab; 5] = [
         SettingsTab::General,
-        SettingsTab::PlaybackScrub,
-        SettingsTab::VideoEnhance,
+        SettingsTab::Images,
+        SettingsTab::Video,
         SettingsTab::Shortcuts,
         SettingsTab::Privacy,
     ];
@@ -40,8 +40,8 @@ impl SettingsTab {
     pub fn index(self) -> usize {
         match self {
             SettingsTab::General => 0,
-            SettingsTab::PlaybackScrub => 1,
-            SettingsTab::VideoEnhance => 2,
+            SettingsTab::Images => 1,
+            SettingsTab::Video => 2,
             SettingsTab::Shortcuts => 3,
             SettingsTab::Privacy => 4,
         }

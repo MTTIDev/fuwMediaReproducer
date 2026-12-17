@@ -52,6 +52,64 @@ impl VideoEnhanceMode {
     }
 }
 
+/// Preferred default GPU texture scaling filter when viewing still images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFilterPref {
+    #[default]
+    SharpLanczos,
+    PixelNearest,
+}
+
+impl ImageFilterPref {
+    fn as_str(self) -> &'static str {
+        match self {
+            ImageFilterPref::SharpLanczos => "lanczos",
+            ImageFilterPref::PixelNearest => "pixel",
+        }
+    }
+
+    fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "pixel" => ImageFilterPref::PixelNearest,
+            _ => ImageFilterPref::SharpLanczos,
+        }
+    }
+}
+
+/// Initial zoom mode when opening a still image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageOpenZoom {
+    #[default]
+    Fit,
+    ActualSize,
+}
+
+impl ImageOpenZoom {
+    fn as_str(self) -> &'static str {
+        match self {
+            ImageOpenZoom::Fit => "fit",
+            ImageOpenZoom::ActualSize => "actual",
+        }
+    }
+
+    fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "actual" => ImageOpenZoom::ActualSize,
+            _ => ImageOpenZoom::Fit,
+        }
+    }
+}
+
+#[inline]
+fn sanitize_slideshow_secs(secs: u64) -> u64 {
+    match secs {
+        0..=2 => 2,
+        3..=4 => 3,
+        5..=7 => 5,
+        _ => 10,
+    }
+}
+
 /// Storyboard pre-warm anchor density for instant 0 ms video scrub previews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StoryboardDensity {
@@ -112,6 +170,11 @@ fn parse_norm_pos(val: Option<&serde_json::Value>) -> Option<[f32; 2]> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppSettings {
     pub theme_mode: ThemeMode,
+    pub image_filter: ImageFilterPref,
+    pub image_open_zoom: ImageOpenZoom,
+    pub show_filmstrip: bool,
+    pub slideshow_secs: u64,
+
     pub video_enhance_mode: VideoEnhanceMode,
     pub video_restore_strength: f32,
 
@@ -130,6 +193,11 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_mode: ThemeMode::Dark,
+            image_filter: ImageFilterPref::SharpLanczos,
+            image_open_zoom: ImageOpenZoom::Fit,
+            show_filmstrip: true,
+            slideshow_secs: 3,
+
             video_enhance_mode: VideoEnhanceMode::Off,
             video_restore_strength: 0.65,
 
@@ -150,6 +218,7 @@ impl AppSettings {
     /// Clamps numeric settings to valid bounds and replaces non-finite values with defaults.
     pub fn sanitized(mut self) -> Self {
         let def = Self::default();
+        self.slideshow_secs = sanitize_slideshow_secs(self.slideshow_secs);
         self.video_restore_strength = clamp_finite(
             self.video_restore_strength,
             def.video_restore_strength,
@@ -165,6 +234,10 @@ impl AppSettings {
         let s = self.sanitized();
         let val = serde_json::json!({
             "theme_mode": s.theme_mode.as_str(),
+            "image_filter": s.image_filter.as_str(),
+            "image_open_zoom": s.image_open_zoom.as_str(),
+            "show_filmstrip": s.show_filmstrip,
+            "slideshow_secs": s.slideshow_secs,
             "video_enhance_mode": s.video_enhance_mode.as_str(),
             "video_restore_strength": s.video_restore_strength,
             "scrub_density": s.scrub_density.as_str(),
@@ -185,6 +258,18 @@ impl AppSettings {
         let mut s = Self::default();
         if let Some(tm) = val.get("theme_mode").and_then(|v| v.as_str()) {
             s.theme_mode = ThemeMode::from_str_lossy(tm);
+        }
+        if let Some(imf) = val.get("image_filter").and_then(|v| v.as_str()) {
+            s.image_filter = ImageFilterPref::from_str_lossy(imf);
+        }
+        if let Some(iz) = val.get("image_open_zoom").and_then(|v| v.as_str()) {
+            s.image_open_zoom = ImageOpenZoom::from_str_lossy(iz);
+        }
+        if let Some(sf) = val.get("show_filmstrip").and_then(|v| v.as_bool()) {
+            s.show_filmstrip = sf;
+        }
+        if let Some(ss) = val.get("slideshow_secs").and_then(|v| v.as_u64()) {
+            s.slideshow_secs = ss;
         }
         if let Some(vm) = val.get("video_enhance_mode").and_then(|v| v.as_str()) {
             s.video_enhance_mode = VideoEnhanceMode::from_str_lossy(vm);
@@ -260,6 +345,10 @@ mod tests {
     fn defaults_and_round_trip() {
         let def = AppSettings::default();
         assert_eq!(def.theme_mode, ThemeMode::Dark);
+        assert_eq!(def.image_filter, ImageFilterPref::SharpLanczos);
+        assert_eq!(def.image_open_zoom, ImageOpenZoom::Fit);
+        assert!(def.show_filmstrip);
+        assert_eq!(def.slideshow_secs, 3);
         assert_eq!(def.video_enhance_mode, VideoEnhanceMode::Off);
         assert!((def.video_restore_strength - 0.65).abs() < 1e-6);
         assert_eq!(def.scrub_density, StoryboardDensity::Standard);
@@ -272,6 +361,10 @@ mod tests {
 
         let custom = AppSettings {
             theme_mode: ThemeMode::Light,
+            image_filter: ImageFilterPref::PixelNearest,
+            image_open_zoom: ImageOpenZoom::ActualSize,
+            show_filmstrip: false,
+            slideshow_secs: 10,
             video_enhance_mode: VideoEnhanceMode::GpuRestore,
             video_restore_strength: 0.80,
             scrub_density: StoryboardDensity::Dense,

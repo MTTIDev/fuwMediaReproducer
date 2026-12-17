@@ -7,7 +7,9 @@ use eframe::egui::{
 
 use crate::i18n::{Language, Texts};
 use crate::media::MediaItem;
-use crate::settings::{AppSettings, StoryboardDensity, ThemeMode, VideoEnhanceMode};
+use crate::settings::{
+    AppSettings, ImageFilterPref, ImageOpenZoom, StoryboardDensity, ThemeMode, VideoEnhanceMode,
+};
 use crate::theme::{self, DARK_PALETTE, LIGHT_PALETTE, Icon};
 use crate::ui::widgets::{
     icon_button, keycap, keycap_width, mono_badge, row_divider, section_card, segmented_control,
@@ -149,8 +151,8 @@ pub fn render_settings_modal(
                     ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                     let nav_icons = [
                         Icon::Settings,
+                        Icon::Viewer,
                         Icon::Filmstrip,
-                        Icon::Enhance,
                         Icon::Keyboard,
                         Icon::Shield,
                     ];
@@ -516,7 +518,112 @@ fn render_tab_body(
                 );
             });
         }
-        SettingsTab::PlaybackScrub => {
+        SettingsTab::Images => {
+            section_card(ui, t.settings_images_heading, |ui| {
+                setting_row_inline(
+                    ui,
+                    t.image_filter_label,
+                    t.image_filter_desc,
+                    190.0,
+                    |ui| {
+                        if segmented_control(
+                            ui,
+                            "set_img_filter",
+                            &mut settings.image_filter,
+                            &[
+                                (ImageFilterPref::SharpLanczos, t.image_filter_options[0]),
+                                (ImageFilterPref::PixelNearest, t.image_filter_options[1]),
+                            ],
+                        ) {
+                            act.settings_changed = true;
+                        }
+                    },
+                );
+                row_divider(ui);
+                setting_row_inline(
+                    ui,
+                    t.image_open_zoom_label,
+                    t.image_open_zoom_desc,
+                    156.0,
+                    |ui| {
+                        if segmented_control(
+                            ui,
+                            "set_img_zoom",
+                            &mut settings.image_open_zoom,
+                            &[
+                                (ImageOpenZoom::Fit, t.image_open_zoom_options[0]),
+                                (ImageOpenZoom::ActualSize, t.image_open_zoom_options[1]),
+                            ],
+                        ) {
+                            act.settings_changed = true;
+                        }
+                    },
+                );
+                row_divider(ui);
+                setting_row_inline(
+                    ui,
+                    t.image_filmstrip_label,
+                    t.image_filmstrip_desc,
+                    48.0,
+                    |ui| {
+                        if toggle_switch(ui, &mut settings.show_filmstrip).changed() {
+                            act.settings_changed = true;
+                        }
+                    },
+                );
+                row_divider(ui);
+                setting_row_stacked(ui, t.slideshow_label, t.image_slideshow_desc, |ui| {
+                    if segmented_control(
+                        ui,
+                        "set_img_slide",
+                        &mut settings.slideshow_secs,
+                        &[(2, "2s"), (3, "3s"), (5, "5s"), (10, "10s")],
+                    ) {
+                        act.settings_changed = true;
+                    }
+                });
+            });
+        }
+        SettingsTab::Video => {
+            let desc = match settings.video_enhance_mode {
+                VideoEnhanceMode::Off => t.option_video_off_desc,
+                VideoEnhanceMode::GpuRestore => t.video_gpu_desc,
+            };
+            section_card(ui, "", |ui| {
+                setting_row_inline(ui, t.settings_video_heading, desc, 204.0, |ui| {
+                    if segmented_control(
+                        ui,
+                        "set_vid_mode",
+                        &mut settings.video_enhance_mode,
+                        &[
+                            (VideoEnhanceMode::Off, t.option_off_label),
+                            (VideoEnhanceMode::GpuRestore, t.video_gpu_label),
+                        ],
+                    ) {
+                        act.settings_changed = true;
+                    }
+                });
+
+                if settings.video_enhance_mode == VideoEnhanceMode::GpuRestore {
+                    row_divider(ui);
+                    let pct = (settings.video_restore_strength * 100.0).round() as u32;
+                    let badge = format!("{pct}%");
+                    setting_row_stacked(ui, t.video_restore_strength_label, "", |ui| {
+                        if studio_slider(
+                            ui,
+                            "set_vid_strength",
+                            &mut settings.video_restore_strength,
+                            0.0,
+                            1.0,
+                            &badge,
+                        ) {
+                            act.settings_changed = true;
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(12.0);
             section_card(ui, t.settings_scrub_heading, |ui| {
                 setting_row_stacked(ui, t.scrub_density_label, t.scrub_density_desc, |ui| {
                     if segmented_control(
@@ -558,59 +665,10 @@ fn render_tab_body(
                         }
                     },
                 );
-            });
-
-            ui.add_space(12.0);
-            section_card(ui, t.canvas_scrub_heading, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(t.canvas_scrub_desc)
-                            .font(egui::FontId::proportional(12.0))
-                            .color(p.text_mid),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.0);
-                keycap(ui, "Click + Hold + Drag · Shift");
-            });
-        }
-        SettingsTab::VideoEnhance => {
-            let desc = match settings.video_enhance_mode {
-                VideoEnhanceMode::Off => t.option_video_off_desc,
-                VideoEnhanceMode::GpuRestore => t.video_gpu_desc,
-            };
-            section_card(ui, "", |ui| {
-                setting_row_inline(ui, t.settings_video_heading, desc, 204.0, |ui| {
-                    if segmented_control(
-                        ui,
-                        "set_vid_mode",
-                        &mut settings.video_enhance_mode,
-                        &[
-                            (VideoEnhanceMode::Off, t.option_off_label),
-                            (VideoEnhanceMode::GpuRestore, t.video_gpu_label),
-                        ],
-                    ) {
-                        act.settings_changed = true;
-                    }
+                row_divider(ui);
+                setting_row_stacked(ui, t.canvas_scrub_heading, t.canvas_scrub_desc, |ui| {
+                    keycap(ui, "Click + Hold + Drag · Shift");
                 });
-
-                if settings.video_enhance_mode == VideoEnhanceMode::GpuRestore {
-                    row_divider(ui);
-                    let pct = (settings.video_restore_strength * 100.0).round() as u32;
-                    let badge = format!("{pct}%");
-                    setting_row_stacked(ui, t.video_restore_strength_label, "", |ui| {
-                        if studio_slider(
-                            ui,
-                            "set_vid_strength",
-                            &mut settings.video_restore_strength,
-                            0.0,
-                            1.0,
-                            &badge,
-                        ) {
-                            act.settings_changed = true;
-                        }
-                    });
-                }
             });
         }
         SettingsTab::Shortcuts => {
